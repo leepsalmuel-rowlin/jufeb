@@ -352,6 +352,10 @@
             cloudSyncStatus: 'idle', // 'idle' | 'saving' | 'saved' | 'error'
             cloudSyncError: '',
             cloudChunkCount: 0,
+            cloudLastSavedAt: 0,
+            cloudLastPulledAt: 0,
+            cloudUserEmail: '',
+            showCloudSyncModal: false,
             defaultTheme: 'light', // 'light' | 'dark' | 'system' (User's saved startup default)
             activeTheme: 'light',  // 'light' | 'dark' (Currently displayed theme)
             isOwnerUnlocked: false, // Secret Owner-Only Topnotcher Mode (5-tap logo + PIN; hidden from classmates!)
@@ -1116,6 +1120,7 @@
                 if (user) {
                     const prevUid = localStorage.getItem('elementVaultLastUid');
                     userId = user.uid;
+                    state.cloudUserEmail = user.email || '';
                     if (!state.playerProfile.displayName) {
                         state.playerProfile.displayName = (user.displayName || (user.email ? user.email.split('@')[0] : 'Engineer')).trim();
                     }
@@ -1146,8 +1151,7 @@
                     }
                     localStorage.setItem('elementVaultLastUid', user.uid);
                     state.isLoaded = true;
-                    enforceSingleSession(); 
-                    setupCloudSync(user);
+                    enforceSingleSession().then(() => setupCloudSync(user));
                 } else {
                     userId = null;
                     state.isOwnerUnlocked = false;
@@ -1161,21 +1165,43 @@
             renderApp();
         }
 
-        function enforceSingleSession() {
+        let sessionClaimTs = 0;
+
+        async function enforceSingleSession() {
             if (!userId || !db) return;
             const sessionRef = doc(db, 'artifacts', appId, 'users', userId, 'appData', 'activeSession');
-            
-            setDoc(sessionRef, { sessionId: mySessionId, timestamp: Date.now() }).catch(e => {
-                if (e.code === 'permission-denied') {
-                    showToast("Firestore Error: Permission Denied. Ilagay ang Firestore sa 'Test Mode' sa loob ng Firebase console.", "error");
-                }
-            });
+            sessionClaimTs = Date.now();
+            const claimTs = sessionClaimTs;
 
-            if (sessionUnsubscribe) sessionUnsubscribe();
+            if (sessionUnsubscribe) {
+                sessionUnsubscribe();
+                sessionUnsubscribe = null;
+            }
+
+            // CRITICAL: Claim activeSession BEFORE subscribing to onSnapshot so stale cached sessionId from PC never falsely triggers sessionConflict on CP!
+            try {
+                await setDoc(sessionRef, { sessionId: mySessionId, timestamp: claimTs });
+            } catch (e) {
+                console.error("ActiveSession claim error:", e);
+                if (e.code === 'permission-denied') {
+                    state.cloudSyncStatus = 'error';
+                    state.cloudSyncError = 'permission-denied (Firestore Rules expired/blocked)';
+                    updateCloudSyncBadgeDOM();
+                    showToast("⚠️ Firestore Error: Permission Denied! Check Firebase Rules (Test Mode may have expired).", "error");
+                }
+            }
+
             sessionUnsubscribe = onSnapshot(sessionRef, (snap) => {
                 if (snap.exists()) {
                     const data = snap.data();
-                    if (data.sessionId !== mySessionId) {
+                    const snapTs = Number(data.timestamp) || 0;
+                    // Ignore stale snapshots older than our own claim!
+                    if (data.sessionId && data.sessionId !== mySessionId && snapTs >= claimTs) {
+                        // Flush any unsaved local reviews BEFORE locking this device!
+                        const hasPending = Boolean(cloudSaveTimer) || Boolean(localStorage.getItem('elementVaultPendingSyncTs'));
+                        if (hasPending && window.saveToCloud) {
+                            window.saveToCloud(true);
+                        }
                         state.sessionConflict = true;
                         window.endSession();
                         renderApp();
@@ -1184,10 +1210,11 @@
             }, (error) => console.error("Session listener error:", error));
         }
 
-        window.takeoverSession = () => {
+        window.takeoverSession = async () => {
             state.sessionConflict = false;
-            enforceSingleSession(); 
-            setupCloudSync();
+            renderApp();
+            await enforceSingleSession();
+            await setupCloudSync();
             renderApp();
         };
 
@@ -1339,6 +1366,7 @@
                     }
                     safeLocalStorageSet('elementVaultHistory', JSON.stringify(state.history));
                     saveLocalTelemetryOnly(false);
+                    state.cloudLastPulledAt = Date.now();
                     if (!shouldPushMergedVault) {
                         localStorage.removeItem('elementVaultPendingSyncTs');
                         state.cloudSyncStatus = 'saved';
@@ -1350,13 +1378,14 @@
                         state.playerProfile.displayName = (authUser.displayName || (authUser.email ? authUser.email.split('@')[0] : 'Engineer')).trim();
                     }
                     ensureValidActiveFolder();
+                    state.cloudLastPulledAt = Date.now();
                     if (state.terms.length > 0) shouldPushMergedVault = true;
                 }
                 isCloudSynced = true;
             } catch (e) {
                 console.error("Error fetching from cloud:", e);
                 state.cloudSyncStatus = 'error';
-                state.cloudSyncError = (e && e.message) ? String(e.message).slice(0, 60) : 'network';
+                state.cloudSyncError = (e && (e.code || e.message)) ? `${e.code ? e.code + ': ' : ''}${e.message || ''}`.slice(0, 90) : 'network';
             } finally {
                 if (!state.isOwnerUnlocked && state.currentView === 'topnotcher') {
                     state.currentView = 'dashboard';
@@ -1390,26 +1419,16 @@
                 try {
                     const nowTs = Date.now();
                     const cloudTerms = sanitizeForFirestore(cleanTermsForStorage(state.terms, true));
-                    const chunks = chunkTermsByBytes(cloudTerms, 340000);
+                    const cloudTermsBytes = JSON.stringify(cloudTerms).length;
                     const prevChunkCount = Number(state.cloudChunkCount) || 0;
-                    const useSharding = chunks.length > 1;
+                    // Keep classic single-doc vault when <= 620 KB (fast + 100% readable even by older cached tabs!); auto-shard into <= 340 KB chunks above 620 KB!
+                    const chunks = cloudTermsBytes > 620000 ? chunkTermsByBytes(cloudTerms, 340000) : [cloudTerms];
+                    let useSharding = chunks.length > 1;
 
-                    // Atomic Sharded Save: write ALL chunks FIRST before updating vault metadata doc!
-                    if (useSharding) {
-                        await Promise.all(
-                            chunks.map((chunkArr, idx) =>
-                                setDoc(
-                                    doc(db, 'artifacts', appId, 'users', userId, 'appData', `vault_chunk_${idx}`),
-                                    { chunkIndex: idx, totalChunks: chunks.length, updatedAt: nowTs, terms: chunkArr }
-                                )
-                            )
-                        );
-                    }
-
-                    const vaultPayload = sanitizeForFirestore({
+                    const buildVaultPayload = (sharded, chunkArrList) => sanitizeForFirestore({
                         folders: state.folders || [],
-                        terms: useSharding ? [] : cloudTerms,
-                        termsChunkCount: useSharding ? chunks.length : 0,
+                        terms: sharded ? [] : cloudTerms,
+                        termsChunkCount: sharded ? chunkArrList.length : 0,
                         vaultUpdatedAt: nowTs,
                         history: state.history || {},
                         activityLog: state.activityLog || {},
@@ -1435,10 +1454,39 @@
                         geminiModel: state.geminiModel || 'auto'
                     });
 
-                    await setDoc(docRef, vaultPayload);
+                    const writeSharded = async (chunkList) => {
+                        await Promise.all(
+                            chunkList.map((chunkArr, idx) =>
+                                setDoc(
+                                    doc(db, 'artifacts', appId, 'users', userId, 'appData', `vault_chunk_${idx}`),
+                                    { chunkIndex: idx, totalChunks: chunkList.length, updatedAt: nowTs, terms: chunkArr }
+                                )
+                            )
+                        );
+                        await setDoc(docRef, buildVaultPayload(true, chunkList));
+                    };
+
+                    if (useSharding) {
+                        await writeSharded(chunks);
+                    } else {
+                        try {
+                            await setDoc(docRef, buildVaultPayload(false, chunks));
+                        } catch (singleErr) {
+                            const msg = String(singleErr && (singleErr.code || singleErr.message) || '');
+                            if (/size|maximum|1048576|invalid-argument/i.test(msg)) {
+                                // Unexpected Firestore BSON overhead pushed single-doc > 1 MiB -> immediately auto-shard!
+                                const forcedChunks = chunkTermsByBytes(cloudTerms, 320000);
+                                useSharding = true;
+                                await writeSharded(forcedChunks);
+                                state.cloudChunkCount = forcedChunks.length;
+                            } else {
+                                throw singleErr;
+                            }
+                        }
+                    }
 
                     // Clean up any stale leftover chunk docs if deck shrank
-                    const newChunkCount = useSharding ? chunks.length : 0;
+                    const newChunkCount = useSharding ? (state.cloudChunkCount || chunks.length) : 0;
                     if (prevChunkCount > newChunkCount) {
                         for (let i = newChunkCount; i < prevChunkCount; i++) {
                             deleteDoc(doc(db, 'artifacts', appId, 'users', userId, 'appData', `vault_chunk_${i}`)).catch(() => {});
@@ -1446,23 +1494,28 @@
                     }
 
                     state.cloudChunkCount = newChunkCount;
+                    state.cloudLastSavedAt = nowTs;
                     state.cloudSyncStatus = 'saved';
                     state.cloudSyncError = '';
                     localStorage.removeItem('elementVaultPendingSyncTs');
                     updateCloudSyncBadgeDOM();
+                    if (state.showCloudSyncModal) renderApp();
 
                     if (typeof publishLeaderboardStats === 'function') {
                         publishLeaderboardStats();
                     }
                 } catch (e) {
                     console.error("Error saving to cloud:", e);
+                    const errCode = (e && e.code) ? String(e.code) : '';
+                    const errMsg = (e && e.message) ? String(e.message) : 'save_failed';
                     state.cloudSyncStatus = 'error';
-                    state.cloudSyncError = (e && (e.code || e.message)) ? String(e.code || e.message).slice(0, 65) : 'save_failed';
+                    state.cloudSyncError = `${errCode ? errCode + ': ' : ''}${errMsg}`.slice(0, 110);
                     safeLocalStorageSet('elementVaultPendingSyncTs', String(Date.now()));
                     updateCloudSyncBadgeDOM();
-                    if (Date.now() - lastCloudErrorToastTs > 12000) {
+                    if (state.showCloudSyncModal) renderApp();
+                    if (Date.now() - lastCloudErrorToastTs > 10000) {
                         lastCloudErrorToastTs = Date.now();
-                        showToast("⚠️ Cloud sync delayed — progress mo SAFE locally at auto-re-retry!", "error");
+                        showToast(`⚠️ Cloud save failed (${errCode || 'error'}): ${errMsg.slice(0, 65)} — SAFE locally!`, "error");
                     }
                 } finally {
                     cloudUploadInFlight = false;
@@ -1479,17 +1532,40 @@
             }
         };
 
-        window.manualSyncVault = (event) => {
+        window.openCloudSyncModal = (event) => {
             if (event) event.stopPropagation();
-            if (!userId || !db) {
-                showToast("Offline mode — progress saved locally on this device.");
-                return;
-            }
-            showToast("☁️ Syncing your vault to cloud...");
+            state.showCloudSyncModal = true;
+            renderApp();
+        };
+
+        window.closeCloudSyncModal = () => {
+            state.showCloudSyncModal = false;
+            renderApp();
+        };
+
+        window.forceCloudPush = async (event) => {
+            if (event) event.stopPropagation();
+            if (!userId || !db) return showToast("Offline mode — sign in first.", "error");
+            state.sessionConflict = false;
+            showToast("⬆️ Uploading latest local progress to cloud...");
+            await enforceSingleSession();
             window.saveToCloud(true);
         };
 
-        // Flush pending debounced cloud saves immediately when tab hides, phone locks, or page reloads!
+        window.forceCloudPull = async (event) => {
+            if (event) event.stopPropagation();
+            if (!userId || !db) return showToast("Offline mode — sign in first.", "error");
+            state.sessionConflict = false;
+            showToast("⬇️ Pulling latest reviews from cloud...");
+            await enforceSingleSession();
+            await setupCloudSync();
+            showToast("✅ Synced latest cloud progress!");
+        };
+
+        window.manualSyncVault = (event) => window.openCloudSyncModal(event);
+
+        // Flush pending debounced cloud saves on tab hide/refresh AND auto-pull latest cloud progress when returning to app (CP <-> PC!)
+        let lastAutoPullTs = 0;
         function flushPendingCloudSaveOnExit() {
             if (!userId || !db || state.sessionConflict) return;
             const hasPending = Boolean(cloudSaveTimer) || Boolean(localStorage.getItem('elementVaultPendingSyncTs'));
@@ -1498,7 +1574,15 @@
             }
         }
         document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden') flushPendingCloudSaveOnExit();
+            if (document.visibilityState === 'hidden') {
+                flushPendingCloudSaveOnExit();
+            } else if (document.visibilityState === 'visible') {
+                const now = Date.now();
+                if (userId && db && !state.sessionConflict && !state.sessionData && (now - lastAutoPullTs > 15000)) {
+                    lastAutoPullTs = now;
+                    setupCloudSync();
+                }
+            }
         });
         window.addEventListener('pagehide', flushPendingCloudSaveOnExit);
 
@@ -13685,6 +13769,58 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
                         </div>
                     </div>`;
                 }
+            }
+
+            // Cloud Sync Inspector Modal (1-tap diagnostic + Force Push / Force Pull for CP <-> PC!)
+            if (state.showCloudSyncModal) {
+                const todayKeySync = getTodayDateKey();
+                const todayHrsSync = (state.activityLog && state.activityLog[todayKeySync]) || {};
+                let todayAnsSync = 0;
+                Object.keys(todayHrsSync).forEach(h => { todayAnsSync += (Number(todayHrsSync[h]?.c) || 0) + (Number(todayHrsSync[h]?.w) || 0); });
+                const vaultSizeKb = Math.round(JSON.stringify(cleanTermsForStorage(state.terms, true)).length / 1024);
+                const fmtSyncTime = (ts) => ts ? new Date(ts).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit' }) : 'Not yet';
+                const hasPendingFlag = Boolean(localStorage.getItem('elementVaultPendingSyncTs'));
+                const statusBadge = state.cloudSyncStatus === 'saved'
+                    ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-emerald-100 text-emerald-700">✅ Synced to Cloud</span>`
+                    : state.cloudSyncStatus === 'saving'
+                        ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-amber-100 text-amber-800 animate-pulse">⏳ Saving…</span>`
+                        : state.cloudSyncStatus === 'error'
+                            ? `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-rose-100 text-rose-700">⚠️ Sync Error</span>`
+                            : `<span class="px-2.5 py-0.5 rounded-full text-[11px] font-black bg-slate-100 text-slate-600">☁️ Ready</span>`;
+
+                content += `
+                <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 fade-in" onclick="window.closeCloudSyncModal()">
+                    <div class="bg-white rounded-3xl p-6 w-full max-w-md shadow-2xl zoom-in space-y-4 border border-slate-200" onclick="event.stopPropagation()">
+                        <div class="flex items-center justify-between gap-2">
+                            <h3 class="text-lg font-black text-slate-900 flex items-center gap-2"><i class="ph-fill ph-cloud-check text-indigo-500 text-xl"></i> Cloud Sync Status</h3>
+                            ${statusBadge}
+                        </div>
+                        <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-xs space-y-1.5 font-semibold text-slate-700">
+                            <div class="flex justify-between gap-2"><span class="text-slate-500">Account:</span><span class="font-mono font-bold text-slate-900 truncate max-w-[220px]">${escapeHTML(state.cloudUserEmail || userId || 'Not signed in')}</span></div>
+                            <div class="flex justify-between gap-2"><span class="text-slate-500">Cards / Size:</span><span class="font-mono font-bold text-slate-900">${state.terms.length.toLocaleString()} cards • ${vaultSizeKb} KB (${state.cloudChunkCount > 0 ? `${state.cloudChunkCount} shards` : 'Single Doc'})</span></div>
+                            <div class="flex justify-between gap-2"><span class="text-slate-500">Today's Reviews:</span><span class="font-mono font-black text-emerald-700">${todayAnsSync} answers</span></div>
+                            <div class="flex justify-between gap-2"><span class="text-slate-500">Last Cloud Push:</span><span class="font-mono text-slate-800">${fmtSyncTime(state.cloudLastSavedAt)}</span></div>
+                            <div class="flex justify-between gap-2"><span class="text-slate-500">Last Cloud Pull:</span><span class="font-mono text-slate-800">${fmtSyncTime(state.cloudLastPulledAt)}</span></div>
+                            ${hasPendingFlag ? `<div class="text-[11px] font-bold text-amber-700 pt-1">📌 Local unsynced changes detected — tap Push to upload now.</div>` : ''}
+                        </div>
+                        ${state.cloudSyncError ? `
+                        <div class="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-700 space-y-1">
+                            <div class="font-black">❌ Last Firebase Error:</div>
+                            <div class="font-mono text-[11px] break-all">${escapeHTML(state.cloudSyncError)}</div>
+                            <div class="text-[10px] font-bold text-slate-600 pt-0.5">If this says <b>permission-denied</b>, extend your Firestore Rules expiration date in Firebase Console!</div>
+                        </div>
+                        ` : ''}
+                        <div class="grid grid-cols-2 gap-2">
+                            <button type="button" onclick="window.forceCloudPush(event)" class="py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95">
+                                <i class="ph-bold ph-cloud-arrow-up text-sm"></i> Push to Cloud
+                            </button>
+                            <button type="button" onclick="window.forceCloudPull(event)" class="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95">
+                                <i class="ph-bold ph-cloud-arrow-down text-sm"></i> Pull from Cloud
+                            </button>
+                        </div>
+                        <button type="button" onclick="window.closeCloudSyncModal()" class="w-full py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs transition-colors">Close</button>
+                    </div>
+                </div>`;
             }
 
             // Secret Owner PIN Modal (Triggered ONLY by 5 quick taps on the app logo)
