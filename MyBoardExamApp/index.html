@@ -6535,9 +6535,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const data = getCloseEyeCurrentCardSpokenData();
             if (!data || !data.isMcq) return;
             closeEyeState.ttsSource = data.ttsSource;
+            const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
             const qNum = state.currentCardIndex + 1;
             const segs = [];
             if (prefix) segs.push(prefix);
+            else if (isIntake) segs.push(`New card. ${state.sessionData.queue.length} left.`);
             else segs.push(`Question ${qNum}.`);
             segs.push(data.stem);
             data.options.forEach(o => {
@@ -6555,7 +6557,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         async function loadAndSpeakCurrentCloseEyeCard(forceRegenTts = false) {
             if (!state.sessionData || !state.sessionData.queue) return;
             const myLoadRun = ++closeEyeState.cardLoadRun;
-            // Auto-skip rare non-MCQ cards cleanly so blind review never gets stuck
+            const isIntake = state.sessionData.type === 'intake';
+            // Auto-skip rare non-MCQ cards cleanly so blind review/intake never gets stuck
             let skipped = 0;
             while (state.currentCardIndex < state.sessionData.queue.length) {
                 initCardSessionState();
@@ -6585,12 +6588,19 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
                     closeEyeState.ttsSource = data ? data.ttsSource : 'local';
                     updateCloseEyeDOM();
-                    speakCloseEyeFullCard(skipped > 0 ? `Skipped non-choice card. Question ${state.currentCardIndex + 1}.` : '');
+                    const skipPrefix = skipped > 0
+                        ? (isIntake ? `Skipped non-choice card. New card. ${state.sessionData.queue.length} left.` : `Skipped non-choice card. Question ${state.currentCardIndex + 1}.`)
+                        : '';
+                    speakCloseEyeFullCard(skipPrefix);
                     // Silently pre-generate & double-check the next 2 cards in background so upcoming questions start in 0ms!
                     prefetchCloseEyeUpcomingScripts(state.currentCardIndex + 1);
                     return;
                 }
-                state.currentCardIndex++;
+                if (isIntake) {
+                    state.sessionData.queue.splice(state.currentCardIndex, 1);
+                } else {
+                    state.currentCardIndex++;
+                }
                 skipped++;
             }
             // Reached end of queue
@@ -6598,7 +6608,10 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             updateCloseEyeDOM();
             playCloseEyeTone('correct');
             safeHaptic([40, 40, 40, 80]);
-            speakCloseEye([`Review session complete! You answered ${closeEyeState.cardsDoneCount} cards with ${closeEyeState.cardsCorrectCount} correct. Great work!`], () => {
+            const doneSpeech = isIntake
+                ? `Intake complete! All ${closeEyeState.cardsCorrectCount} new cards graduated to Level 1. Great work!`
+                : `Review session complete! You answered ${closeEyeState.cardsDoneCount} cards with ${closeEyeState.cardsCorrectCount} correct. Great work!`;
+            speakCloseEye([doneSpeech], () => {
                 if (closeEyeState.active) window.exitCloseEyeMode(true);
             });
         }
@@ -6635,11 +6648,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 playCloseEyeTone('tap_choice');
                 safeHaptic(20);
                 if (S.lastResult && S.lastResult.sessionFinishedNow) {
+                    const isIntakeDone = Boolean(S.lastResult.isIntake);
                     S.phase = 'SESSION_DONE';
                     updateCloseEyeDOM();
                     playCloseEyeTone('correct');
                     safeHaptic([40, 40, 40, 90]);
-                    speakCloseEye([`Review session complete! You answered ${S.cardsDoneCount} cards, ${S.cardsCorrectCount} correct. Great job, Engineer!`], () => {
+                    const doneMsg = isIntakeDone
+                        ? `Intake complete! All ${S.cardsCorrectCount} new cards graduated to Level 1. Great job, Engineer!`
+                        : `Review session complete! You answered ${S.cardsDoneCount} cards, ${S.cardsCorrectCount} correct. Great job, Engineer!`;
+                    speakCloseEye([doneMsg], () => {
                         if (closeEyeState.active) window.exitCloseEyeMode(true);
                     });
                 } else {
@@ -6679,14 +6696,18 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     updateCloseEyeDOM();
                     speakCloseEye([`Is ${slot} your final answer?`]);
                 } else if (S.confirmStage === 2) {
-                    // 3rd tap on SAME choice -> LOCK ANSWER! Strictly Review (+1 level on correct, auto Level 1 on wrong — NO perfect!)
+                    // 3rd tap on SAME choice -> LOCK ANSWER!
+                    // Review: Correct (+1 level) / Wrong (Auto Level 1)
+                    // Micro-Loop Intake (New Cards): Correct (Graduates to Level 1!) / Wrong (Re-queues in set until nailed!)
+                    const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
                     const isCorrect = Boolean(opt.isCorrect);
                     const correctOpt = data.options.find(o => o.isCorrect) || opt;
-                    const gradeRes = window.handleAnswer(isCorrect ? 'correct' : 'wrong', { fromCloseEye: true }) || { newLevel: isCorrect ? 2 : 1, sessionFinishedNow: false, newlyLocked: false };
+                    const gradeRes = window.handleAnswer(isCorrect ? 'correct' : 'wrong', { fromCloseEye: true }) || { newLevel: isCorrect ? (isIntake ? 1 : 2) : (isIntake ? 0 : 1), sessionFinishedNow: false, newlyLocked: false };
 
                     S.cardsDoneCount++;
                     if (isCorrect) S.cardsCorrectCount++;
                     S.lastResult = {
+                        isIntake,
                         isCorrect,
                         chosenLetter: slot,
                         correctLetter: correctOpt.displayLetter,
@@ -6705,14 +6726,17 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     if (isCorrect) {
                         playCloseEyeTone('correct');
                         safeHaptic([35, 35, 65]);
-                        const lvlMsg = gradeRes.newlyLocked
-                            ? 'Your answer is correct! Locked in for February 2027!'
-                            : `Your answer is correct! Level ${gradeRes.newLevel}.`;
+                        const lvlMsg = isIntake
+                            ? 'Your answer is correct! Graduated to Level 1.'
+                            : (gradeRes.newlyLocked
+                                ? 'Your answer is correct! Locked in for February 2027!'
+                                : `Your answer is correct! Level ${gradeRes.newLevel}.`);
                         speakCloseEye([lvlMsg + nextCue]);
                     } else {
                         playCloseEyeTone('wrong');
                         safeHaptic([80, 45, 80]);
-                        speakCloseEye([`Wrong. Back to Level 1. The correct answer is ${correctOpt.displayLetter}. ${correctOpt.cleanText}.${nextCue}`]);
+                        const wrongPrefix = isIntake ? 'Wrong. Re-queued in this set.' : 'Wrong. Back to Level 1.';
+                        speakCloseEye([`${wrongPrefix} The correct answer is ${correctOpt.displayLetter}. ${correctOpt.cleanText}.${nextCue}`]);
                     }
                 }
             }
@@ -6930,11 +6954,16 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             if (!overlay || !closeEyeState.active) return;
             const S = closeEyeState;
             const totalQ = (state.sessionData && state.sessionData.queue) ? state.sessionData.queue.length : 0;
+            const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
             const qNum = Math.min(totalQ, state.currentCardIndex + 1);
             const data = (S.phase === 'READING_CARD') ? getCloseEyeCurrentCardSpokenData() : null;
 
             const counterEl = document.getElementById('ce-counter');
-            if (counterEl) counterEl.textContent = `Card ${qNum}/${totalQ} • ✅ ${S.cardsDoneCount > 0 ? S.cardsCorrectCount : 0} • ❌ ${Math.max(0, S.cardsDoneCount - S.cardsCorrectCount)}`;
+            if (counterEl) {
+                counterEl.textContent = isIntake
+                    ? `Intake • ${totalQ} Left • ✅ ${S.cardsCorrectCount} Grad • 🔁 ${Math.max(0, S.cardsDoneCount - S.cardsCorrectCount)}`
+                    : `Card ${qNum}/${totalQ} • ✅ ${S.cardsDoneCount > 0 ? S.cardsCorrectCount : 0} • ❌ ${Math.max(0, S.cardsDoneCount - S.cardsCorrectCount)}`;
+            }
 
             const modeBtn = document.getElementById('ce-mode-btn');
             if (modeBtn) modeBtn.textContent = S.touchMode === '4finger' ? '🖐️ 4-Finger' : '👆 1-Finger';
@@ -6983,8 +7012,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
                     const r = S.lastResult;
                     statusEl.innerHTML = r.isCorrect
-                        ? `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level ${r.newLevel}!</span> <span class="text-slate-200">Lift &amp; tap any finger for next question</span>`
-                        : `<span class="text-rose-300 font-black">❌ WRONG (Back to Level 1) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer</span>`;
+                        ? `<span class="text-emerald-300 font-black">✅ ${r.isIntake ? `GRADUATED (${r.correctLetter}) → Level 1!` : `CORRECT (${r.correctLetter}) → Level ${r.newLevel}!`}</span> <span class="text-slate-200">Lift &amp; tap any finger for next question</span>`
+                        : `<span class="text-rose-300 font-black">❌ WRONG (${r.isIntake ? 'Re-queued in set' : 'Back to Level 1'}) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer</span>`;
                 } else if (S.phase === 'SESSION_DONE') {
                     statusEl.innerHTML = `<span class="text-emerald-300 font-black">🏆 SESSION COMPLETE! (${S.cardsCorrectCount}/${S.cardsDoneCount} correct)</span> <span class="text-slate-200">Tap anywhere to finish</span>`;
                 }
@@ -7023,11 +7052,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
                     if (slot === S.lastResult.correctLetter) {
                         borderStyle = 'border-emerald-400 bg-emerald-950/70';
-                        badgeText = S.lastResult.isCorrect ? `✅ CORRECT • LVL ${S.lastResult.newLevel}` : '✅ TRUE ANSWER';
+                        badgeText = S.lastResult.isCorrect
+                            ? (S.lastResult.isIntake ? '✅ GRADUATED • LVL 1' : `✅ CORRECT • LVL ${S.lastResult.newLevel}`)
+                            : '✅ TRUE ANSWER';
                         badgeCls = 'text-emerald-300';
                     } else if (!S.lastResult.isCorrect && slot === S.lastResult.chosenLetter) {
                         borderStyle = 'border-rose-500 bg-rose-950/70';
-                        badgeText = '❌ YOUR ANSWER • LVL 1';
+                        badgeText = S.lastResult.isIntake ? '❌ RE-QUEUED IN SET' : '❌ YOUR ANSWER • LVL 1';
                         badgeCls = 'text-rose-300';
                     }
                 }
@@ -7113,8 +7144,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 showToast("Start a Review session first!", "error");
                 return;
             }
-            if (state.sessionData.type !== 'review' && state.sessionData.type !== 'review_ahead') {
-                showToast("Close-Eye Mode is currently for Review sessions only.", "error");
+            if (state.sessionData.type !== 'review' && state.sessionData.type !== 'review_ahead' && state.sessionData.type !== 'intake') {
+                showToast("Close-Eye Mode is supported for Intake (New) and Review sessions.", "error");
                 return;
             }
 
@@ -8640,7 +8671,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 </select>
                             </div>
                         </div>
-                        <button onclick="window.startSession('intake')" ${newTerms.length === 0 ? 'disabled' : ''} class="duo-btn w-full bg-blue-500 hover:bg-blue-600 border-blue-700 disabled:bg-slate-200 disabled:border-slate-300 disabled:text-slate-400 text-white font-black py-3 rounded-2xl flex items-center justify-center gap-2"><i class="ph-fill ph-play"></i> Start Intake</button>
+                        <div class="space-y-2">
+                            <button onclick="window.startSession('intake')" ${newTerms.length === 0 ? 'disabled' : ''} class="duo-btn w-full bg-blue-500 hover:bg-blue-600 border-blue-700 disabled:bg-slate-200 disabled:border-slate-300 disabled:text-slate-400 text-white font-black py-3 rounded-2xl flex items-center justify-center gap-2"><i class="ph-fill ph-play"></i> Start Intake</button>
+                            <button type="button" onclick="window.startCloseEyeReviewSession('intake')" ${newTerms.length === 0 ? 'disabled' : ''} class="w-full py-2 px-3 rounded-xl bg-blue-50 hover:bg-blue-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 text-blue-700 border border-blue-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95" title="Landscape 4-Finger Close-Eye Audio Intake (New Cards • Micro-Loop until Graduated!)">
+                                <i class="ph-fill ph-eye-closed text-sm"></i> Close-Eye Audio Intake
+                            </button>
+                        </div>
                     </div>
 
                     <!-- Review -->
@@ -12106,8 +12142,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     <i class="${state.ttsState === 'speaking' ? 'ph-fill ph-stop-circle' : state.ttsState === 'preparing' ? 'ph-bold ph-spinner-gap animate-spin' : 'ph-fill ph-speaker-high'} text-sm"></i>
                                     <span>${state.ttsState === 'speaking' ? 'Stop' : state.ttsState === 'preparing' ? 'Prep...' : 'Listen'}</span>
                                 </button>
-                                ${(state.sessionData.type === 'review' || state.sessionData.type === 'review_ahead') ? `
-                                <button type="button" onclick="window.enterCloseEyeMode(event)" class="px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition-all active:scale-95 bg-slate-900 hover:bg-slate-800 text-white border border-slate-700 shadow-sm" title="Switch to Landscape 4-Finger Close-Eye Audio Review">
+                                ${(state.sessionData.type === 'review' || state.sessionData.type === 'review_ahead' || state.sessionData.type === 'intake') ? `
+                                <button type="button" onclick="window.enterCloseEyeMode(event)" class="px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition-all active:scale-95 bg-slate-900 hover:bg-slate-800 text-white border border-slate-700 shadow-sm" title="Switch to Landscape 4-Finger Close-Eye Audio Mode">
                                     <i class="ph-fill ph-eye-closed text-sm text-indigo-300"></i>
                                     <span>Close-Eye</span>
                                 </button>
