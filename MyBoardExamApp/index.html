@@ -4145,7 +4145,7 @@
             bucket.s = Math.round(((bucket.s || 0) + (Number(durationSec) || 8)) * 10) / 10;
         }
 
-        window.handleAnswer = (answerType) => {
+        window.handleAnswer = (answerType, opts = {}) => {
             window.stopTTS(true);
             const rawSec = currentCardStartTs > 0 ? (Date.now() - currentCardStartTs) / 1000 : 10;
             const clampedSec = Math.min(45, Math.max(1.5, rawSec));
@@ -4416,6 +4416,16 @@
                 state.sessionLastImpact = null;
             }
 
+            if (opts && opts.fromCloseEye) {
+                return {
+                    newLevel,
+                    prevLevel,
+                    sessionFinishedNow,
+                    newlyLocked,
+                    leechClearedToL3
+                };
+            }
+
             if (sessionFinishedNow) {
                 return window.endSession(true);
             }
@@ -4436,7 +4446,7 @@
 
         function manageTimer() {
             clearInterval(timerInterval);
-            if (state.currentView !== 'session' || !state.sessionData || state.editingTermId) return;
+            if (state.currentView !== 'session' || !state.sessionData || state.editingTermId || (typeof closeEyeState !== 'undefined' && closeEyeState.active)) return;
             
             if (state.timerEnabled && !state.showAnswer) {
                 timerInterval = setInterval(() => {
@@ -5619,6 +5629,956 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             renderApp();
         };
 
+        // =========================================================================
+        // CLOSE-EYE AUDIO REVIEW MODE (LANDSCAPE 4-FINGER BLIND TOUCH CONTROLLER)
+        // =========================================================================
+        const CLOSE_EYE_SLOTS = ['A', 'B', 'C', 'D'];
+        const closeEyeState = {
+            active: false,
+            phase: 'CALIBRATING', // 'CALIBRATING' | 'READY_TO_START' | 'READING_CARD' | 'RESULT_FEEDBACK' | 'SESSION_DONE'
+            touchMode: '4finger', // '4finger' (hold 4 fingers, lift & tap) | '1finger' (fallback direct column tap)
+            preferTaglish: false,
+            rate: 1.1,
+            activeTouches: new Map(), // touchId -> { slot, x, y }
+            anchorX: { A: 0.125, B: 0.375, C: 0.625, D: 0.875 }, // normalized 0..1 calibrated X centers
+            gestureCycle: { active: false, startTs: 0, peakLifted: new Set() },
+            selectedSlot: null, // 'A' | 'B' | 'C' | 'D'
+            confirmStage: 0, // 0 = idle, 1 = choice read once, 2 = asked "Is X your final answer?"
+            lastResult: null,
+            cardsDoneCount: 0,
+            cardsCorrectCount: 0,
+            ttsRun: 0,
+            isSpeaking: false,
+            lastSpokenBanner: '',
+            lastTouchTs: 0,
+            wakeLock: null,
+            keepAliveTimer: null,
+            handOffPauseTimer: null,
+            audioCtx: null,
+            keydownHandler: null,
+            orientationHandler: null
+        };
+
+        function ensureCloseEyeAudioCtx() {
+            try {
+                const AC = window.AudioContext || window.webkitAudioContext;
+                if (!AC) return null;
+                if (!closeEyeState.audioCtx) closeEyeState.audioCtx = new AC();
+                if (closeEyeState.audioCtx.state === 'suspended') closeEyeState.audioCtx.resume().catch(() => {});
+                return closeEyeState.audioCtx;
+            } catch (e) { return null; }
+        }
+
+        function playCloseEyeTone(kind) {
+            const ctx = ensureCloseEyeAudioCtx();
+            if (!ctx) return;
+            try {
+                const now = ctx.currentTime;
+                const playNote = (freq, startOff, dur, gainPeak = 0.12, type = 'sine') => {
+                    const osc = ctx.createOscillator();
+                    const g = ctx.createGain();
+                    osc.type = type;
+                    osc.frequency.setValueAtTime(freq, now + startOff);
+                    g.gain.setValueAtTime(0.0001, now + startOff);
+                    g.gain.exponentialRampToValueAtTime(gainPeak, now + startOff + 0.012);
+                    g.gain.exponentialRampToValueAtTime(0.0001, now + startOff + dur);
+                    osc.connect(g);
+                    g.connect(ctx.destination);
+                    osc.start(now + startOff);
+                    osc.stop(now + startOff + dur + 0.02);
+                };
+                if (kind === 'finger_touch') {
+                    playNote(440, 0, 0.045, 0.07, 'triangle');
+                } else if (kind === 'locked') {
+                    playNote(523.25, 0, 0.14, 0.10);
+                    playNote(659.25, 0.06, 0.16, 0.10);
+                    playNote(783.99, 0.12, 0.22, 0.12);
+                } else if (kind === 'tap_choice') {
+                    playNote(587.33, 0, 0.055, 0.10, 'triangle');
+                } else if (kind === 'confirm_ask') {
+                    playNote(587.33, 0, 0.07, 0.11);
+                    playNote(783.99, 0.075, 0.10, 0.12);
+                } else if (kind === 'correct') {
+                    playNote(523.25, 0, 0.10, 0.12);
+                    playNote(659.25, 0.08, 0.10, 0.12);
+                    playNote(783.99, 0.16, 0.12, 0.13);
+                    playNote(1046.5, 0.24, 0.22, 0.15);
+                } else if (kind === 'wrong') {
+                    playNote(270, 0, 0.14, 0.14, 'sawtooth');
+                    playNote(205, 0.15, 0.20, 0.14, 'sawtooth');
+                } else if (kind === 'repeat') {
+                    playNote(660, 0, 0.06, 0.09);
+                    playNote(660, 0.085, 0.06, 0.09);
+                }
+            } catch (e) {}
+        }
+
+        function stopCloseEyeSpeech() {
+            closeEyeState.ttsRun++;
+            closeEyeState.isSpeaking = false;
+            if (closeEyeState.keepAliveTimer) {
+                clearInterval(closeEyeState.keepAliveTimer);
+                closeEyeState.keepAliveTimer = null;
+            }
+            if ('speechSynthesis' in window) {
+                try { window.speechSynthesis.cancel(); } catch (e) {}
+            }
+        }
+
+        function speakCloseEye(segments, onComplete = null) {
+            stopCloseEyeSpeech();
+            const myRun = closeEyeState.ttsRun;
+            const list = Array.isArray(segments) ? segments : [segments];
+            const chunks = [];
+            list.forEach(seg => {
+                const text = String(seg || '').replace(/\s+/g, ' ').trim();
+                if (!text) return;
+                if (text.length <= 155) {
+                    chunks.push(text);
+                } else {
+                    const parts = text.match(/[^.!?]+[.!?]*/g) || [text];
+                    parts.forEach(p => { if (p.trim()) chunks.push(p.trim()); });
+                }
+            });
+            closeEyeState.lastSpokenBanner = chunks.join(' • ');
+            if (chunks.length === 0) {
+                if (onComplete) onComplete();
+                return;
+            }
+            if (!('speechSynthesis' in window)) {
+                updateCloseEyeDOM();
+                if (onComplete) setTimeout(onComplete, 400);
+                return;
+            }
+
+            const chosenVoice = pickBestBrowserVoice(closeEyeState.preferTaglish);
+            const rate = Math.min(1.5, Math.max(0.8, Number(closeEyeState.rate) || 1.1));
+            closeEyeState.isSpeaking = true;
+            updateCloseEyeDOM();
+
+            // Android Chrome keep-alive so long thermo/MELE stems never stall mid-sentence
+            closeEyeState.keepAliveTimer = setInterval(() => {
+                if (!closeEyeState.active || myRun !== closeEyeState.ttsRun) {
+                    clearInterval(closeEyeState.keepAliveTimer);
+                    closeEyeState.keepAliveTimer = null;
+                    return;
+                }
+                try {
+                    if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+                } catch (e) {}
+            }, 7000);
+
+            let idx = 0;
+            const speakNext = () => {
+                if (!closeEyeState.active || myRun !== closeEyeState.ttsRun) return;
+                if (idx >= chunks.length) {
+                    closeEyeState.isSpeaking = false;
+                    if (closeEyeState.keepAliveTimer) {
+                        clearInterval(closeEyeState.keepAliveTimer);
+                        closeEyeState.keepAliveTimer = null;
+                    }
+                    updateCloseEyeDOM();
+                    if (onComplete) onComplete();
+                    return;
+                }
+                try {
+                    const utt = new SpeechSynthesisUtterance(chunks[idx]);
+                    if (chosenVoice) {
+                        utt.voice = chosenVoice;
+                        utt.lang = chosenVoice.lang;
+                    } else {
+                        utt.lang = closeEyeState.preferTaglish ? 'fil-PH' : 'en-US';
+                    }
+                    utt.rate = rate;
+                    utt.pitch = 1.0;
+                    utt.onend = () => {
+                        if (myRun !== closeEyeState.ttsRun) return;
+                        idx++;
+                        speakNext();
+                    };
+                    utt.onerror = () => {
+                        if (myRun !== closeEyeState.ttsRun) return;
+                        idx++;
+                        speakNext();
+                    };
+                    window.speechSynthesis.speak(utt);
+                } catch (e) {
+                    closeEyeState.isSpeaking = false;
+                    updateCloseEyeDOM();
+                }
+            };
+            speakNext();
+        }
+
+        function getCloseEyeCurrentCardSpokenData() {
+            if (!state.sessionData || !state.sessionData.queue[state.currentCardIndex]) return null;
+            const card = state.sessionData.queue[state.currentCardIndex];
+            const shuffledOpts = (state.currentShuffledChoices && state.currentShuffledChoices.cardId === card.id && state.currentShuffledChoices.options)
+                ? state.currentShuffledChoices.options
+                : buildShuffledChoicesForCard(card);
+            if (!shuffledOpts || shuffledOpts.length < 2) return { card, isMcq: false, stem: '', options: [] };
+
+            const useTaglish = Boolean(closeEyeState.preferTaglish && card.taglishSimplified && card.taglishSimplified.stem);
+            const cachedScript = useTaglish ? card.ttsScriptTaglish : card.ttsScriptOrig;
+            const { stem: origStem } = parseQuestionAndChoices(card.question);
+
+            let cleanStem = '';
+            if (cachedScript && cachedScript.stem) {
+                cleanStem = cachedScript.stem;
+            } else if (useTaglish) {
+                cleanStem = localCleanForTTS(card.taglishSimplified.stem);
+            } else {
+                cleanStem = localCleanForTTS(origStem);
+            }
+
+            const tChoicesMap = (useTaglish && card.taglishSimplified.choices) ? card.taglishSimplified.choices : {};
+            const options = shuffledOpts.map(opt => {
+                let cleanText = '';
+                if (cachedScript && cachedScript.choices && cachedScript.choices[opt.origLetter]) {
+                    cleanText = cachedScript.choices[opt.origLetter];
+                } else if (useTaglish && tChoicesMap[opt.origLetter]) {
+                    cleanText = localCleanForTTS(tChoicesMap[opt.origLetter]);
+                } else {
+                    cleanText = localCleanForTTS(opt.text);
+                }
+                return {
+                    displayLetter: opt.displayLetter,
+                    origLetter: opt.origLetter,
+                    rawText: useTaglish && tChoicesMap[opt.origLetter] ? tChoicesMap[opt.origLetter] : opt.text,
+                    cleanText: cleanText || localCleanForTTS(opt.text),
+                    isCorrect: Boolean(opt.isCorrect)
+                };
+            });
+
+            return { card, isMcq: true, stem: cleanStem, rawStem: useTaglish ? card.taglishSimplified.stem : origStem, options };
+        }
+
+        function speakCloseEyeFullCard(prefix = '') {
+            const data = getCloseEyeCurrentCardSpokenData();
+            if (!data || !data.isMcq) return;
+            const qNum = state.currentCardIndex + 1;
+            const segs = [];
+            if (prefix) segs.push(prefix);
+            else segs.push(`Question ${qNum}.`);
+            segs.push(data.stem);
+            data.options.forEach(o => {
+                segs.push(`Choice ${o.displayLetter}. ${o.cleanText}`);
+            });
+            speakCloseEye(segs);
+        }
+
+        function speakCloseEyeQuestionOnly(prefix = 'Repeating question.') {
+            const data = getCloseEyeCurrentCardSpokenData();
+            if (!data || !data.isMcq) return;
+            speakCloseEye([prefix, data.stem]);
+        }
+
+        function loadAndSpeakCurrentCloseEyeCard() {
+            if (!state.sessionData || !state.sessionData.queue) return;
+            // Auto-skip rare non-MCQ cards cleanly so blind review never gets stuck
+            let skipped = 0;
+            while (state.currentCardIndex < state.sessionData.queue.length) {
+                initCardSessionState();
+                const data = getCloseEyeCurrentCardSpokenData();
+                if (data && data.isMcq) {
+                    closeEyeState.phase = 'READING_CARD';
+                    closeEyeState.selectedSlot = null;
+                    closeEyeState.confirmStage = 0;
+                    closeEyeState.lastResult = null;
+                    updateCloseEyeDOM();
+                    speakCloseEyeFullCard(skipped > 0 ? `Skipped non-choice card. Question ${state.currentCardIndex + 1}.` : '');
+                    return;
+                }
+                state.currentCardIndex++;
+                skipped++;
+            }
+            // Reached end of queue
+            closeEyeState.phase = 'SESSION_DONE';
+            updateCloseEyeDOM();
+            playCloseEyeTone('correct');
+            safeHaptic([40, 40, 40, 80]);
+            speakCloseEye([`Review session complete! You answered ${closeEyeState.cardsDoneCount} cards with ${closeEyeState.cardsCorrectCount} correct. Great work!`], () => {
+                if (closeEyeState.active) window.exitCloseEyeMode(true);
+            });
+        }
+
+        function handleCloseEyeSlotTap(slot) {
+            if (!closeEyeState.active) return;
+            const S = closeEyeState;
+
+            if (S.phase === 'CALIBRATING') {
+                // Only allowed directly in 1-finger fallback mode
+                if (S.touchMode === '1finger') {
+                    S.phase = 'READY_TO_START';
+                    playCloseEyeTone('tap_choice');
+                    safeHaptic(20);
+                    loadAndSpeakCurrentCloseEyeCard();
+                }
+                return;
+            }
+
+            if (S.phase === 'READY_TO_START') {
+                playCloseEyeTone('tap_choice');
+                safeHaptic(22);
+                loadAndSpeakCurrentCloseEyeCard();
+                return;
+            }
+
+            if (S.phase === 'SESSION_DONE') {
+                window.exitCloseEyeMode(true);
+                return;
+            }
+
+            if (S.phase === 'RESULT_FEEDBACK') {
+                stopCloseEyeSpeech();
+                playCloseEyeTone('tap_choice');
+                safeHaptic(20);
+                if (S.lastResult && S.lastResult.sessionFinishedNow) {
+                    S.phase = 'SESSION_DONE';
+                    updateCloseEyeDOM();
+                    playCloseEyeTone('correct');
+                    safeHaptic([40, 40, 40, 90]);
+                    speakCloseEye([`Review session complete! You answered ${S.cardsDoneCount} cards, ${S.cardsCorrectCount} correct. Great job, Engineer!`], () => {
+                        if (closeEyeState.active) window.exitCloseEyeMode(true);
+                    });
+                } else {
+                    loadAndSpeakCurrentCloseEyeCard();
+                }
+                return;
+            }
+
+            if (S.phase === 'READING_CARD') {
+                const data = getCloseEyeCurrentCardSpokenData();
+                if (!data || !data.isMcq) return;
+                const opt = data.options.find(o => o.displayLetter === slot);
+                if (!opt) {
+                    stopCloseEyeSpeech();
+                    playCloseEyeTone('wrong');
+                    safeHaptic(30);
+                    speakCloseEye([`There is no choice ${slot} on this question.`]);
+                    return;
+                }
+
+                // Immediately cut current TTS!
+                stopCloseEyeSpeech();
+
+                if (S.selectedSlot !== slot) {
+                    // 1st tap on this choice (or switched to a different finger) -> read THAT choice!
+                    S.selectedSlot = slot;
+                    S.confirmStage = 1;
+                    playCloseEyeTone('tap_choice');
+                    safeHaptic(20);
+                    updateCloseEyeDOM();
+                    speakCloseEye([`${slot}. ${opt.cleanText}`]);
+                } else if (S.confirmStage === 1) {
+                    // 2nd tap on SAME choice -> ask "Is X your final answer?"
+                    S.confirmStage = 2;
+                    playCloseEyeTone('confirm_ask');
+                    safeHaptic([20, 30, 20]);
+                    updateCloseEyeDOM();
+                    speakCloseEye([`Is ${slot} your final answer?`]);
+                } else if (S.confirmStage === 2) {
+                    // 3rd tap on SAME choice -> LOCK ANSWER! Strictly Review (+1 level on correct, auto Level 1 on wrong — NO perfect!)
+                    const isCorrect = Boolean(opt.isCorrect);
+                    const correctOpt = data.options.find(o => o.isCorrect) || opt;
+                    const gradeRes = window.handleAnswer(isCorrect ? 'correct' : 'wrong', { fromCloseEye: true }) || { newLevel: isCorrect ? 2 : 1, sessionFinishedNow: false, newlyLocked: false };
+
+                    S.cardsDoneCount++;
+                    if (isCorrect) S.cardsCorrectCount++;
+                    S.lastResult = {
+                        isCorrect,
+                        chosenLetter: slot,
+                        correctLetter: correctOpt.displayLetter,
+                        correctText: correctOpt.cleanText,
+                        correctRawText: correctOpt.rawText,
+                        newLevel: gradeRes.newLevel,
+                        newlyLocked: gradeRes.newlyLocked,
+                        sessionFinishedNow: gradeRes.sessionFinishedNow
+                    };
+                    S.phase = 'RESULT_FEEDBACK';
+                    S.selectedSlot = null;
+                    S.confirmStage = 0;
+                    updateCloseEyeDOM();
+
+                    const nextCue = S.cardsDoneCount <= 2 ? ' Lift and tap any finger for next question.' : '';
+                    if (isCorrect) {
+                        playCloseEyeTone('correct');
+                        safeHaptic([35, 35, 65]);
+                        const lvlMsg = gradeRes.newlyLocked
+                            ? 'Your answer is correct! Locked in for February 2027!'
+                            : `Your answer is correct! Level ${gradeRes.newLevel}.`;
+                        speakCloseEye([lvlMsg + nextCue]);
+                    } else {
+                        playCloseEyeTone('wrong');
+                        safeHaptic([80, 45, 80]);
+                        speakCloseEye([`Wrong. Back to Level 1. The correct answer is ${correctOpt.displayLetter}. ${correctOpt.cleanText}.${nextCue}`]);
+                    }
+                }
+            }
+        }
+
+        function handleCloseEyeTwoFingerTap() {
+            if (!closeEyeState.active) return;
+            const S = closeEyeState;
+            if (S.phase === 'READY_TO_START') {
+                handleCloseEyeSlotTap('A');
+                return;
+            }
+            if (S.phase === 'READING_CARD') {
+                S.selectedSlot = null;
+                S.confirmStage = 0;
+                playCloseEyeTone('repeat');
+                safeHaptic([22, 28, 22]);
+                updateCloseEyeDOM();
+                speakCloseEyeQuestionOnly('Repeating question.');
+            } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
+                playCloseEyeTone('repeat');
+                safeHaptic([22, 28, 22]);
+                speakCloseEye([`The correct answer is ${S.lastResult.correctLetter}. ${S.lastResult.correctText}.`]);
+            }
+        }
+
+        function handleCloseEyeFullRepeat(fromPause = false) {
+            if (!closeEyeState.active) return;
+            const S = closeEyeState;
+            if (S.phase === 'READY_TO_START') {
+                if (!fromPause) handleCloseEyeSlotTap('A');
+                else {
+                    playCloseEyeTone('locked');
+                    safeHaptic([30, 40, 50]);
+                    speakCloseEye(['Four fingers locked. Lift and tap one finger to start.']);
+                }
+                return;
+            }
+            if (S.phase === 'READING_CARD') {
+                S.selectedSlot = null;
+                S.confirmStage = 0;
+                playCloseEyeTone('repeat');
+                safeHaptic([25, 30, 25, 30]);
+                updateCloseEyeDOM();
+                speakCloseEyeFullCard(fromPause ? 'Four fingers locked. Repeating question and choices.' : 'Repeating question and choices.');
+            } else if (S.phase === 'RESULT_FEEDBACK') {
+                playCloseEyeTone('locked');
+                safeHaptic([25, 35]);
+                speakCloseEye(['Four fingers locked. Lift and tap one finger for next question.']);
+            }
+        }
+
+        function calibrateCloseEyeAnchors(padEl) {
+            const rect = padEl ? padEl.getBoundingClientRect() : { left: 0, width: window.innerWidth || 800 };
+            const w = Math.max(1, rect.width || window.innerWidth || 800);
+            const entries = [...closeEyeState.activeTouches.entries()].sort((a, b) => a[1].x - b[1].x);
+            entries.slice(0, 4).forEach(([id, info], idx) => {
+                const slot = CLOSE_EYE_SLOTS[idx];
+                info.slot = slot;
+                closeEyeState.anchorX[slot] = Math.max(0.02, Math.min(0.98, (info.x - rect.left) / w));
+            });
+        }
+
+        function assignSlotForNewTouch(clientX, padEl) {
+            const heldSlots = new Set([...closeEyeState.activeTouches.values()].map(v => v.slot));
+            const freeSlots = CLOSE_EYE_SLOTS.filter(s => !heldSlots.has(s));
+            if (freeSlots.length === 1) return freeSlots[0]; // 100% immune to finger drift when 3 fingers stay resting!
+            const rect = padEl ? padEl.getBoundingClientRect() : { left: 0, width: window.innerWidth || 800 };
+            const w = Math.max(1, rect.width || window.innerWidth || 800);
+            const normX = Math.max(0, Math.min(1, (clientX - rect.left) / w));
+            const candidates = freeSlots.length > 0 ? freeSlots : CLOSE_EYE_SLOTS;
+            let bestSlot = candidates[0];
+            let bestDist = Infinity;
+            candidates.forEach(s => {
+                const dist = Math.abs(normX - (closeEyeState.anchorX[s] ?? 0.5));
+                if (dist < bestDist) {
+                    bestDist = dist;
+                    bestSlot = s;
+                }
+            });
+            return bestSlot;
+        }
+
+        function bindCloseEyePadEvents(padEl) {
+            const onTouchStart = (e) => {
+                if (!closeEyeState.active) return;
+                e.preventDefault();
+                closeEyeState.lastTouchTs = Date.now();
+                ensureCloseEyeAudioCtx();
+                if (closeEyeState.handOffPauseTimer) {
+                    clearTimeout(closeEyeState.handOffPauseTimer);
+                    closeEyeState.handOffPauseTimer = null;
+                }
+
+                // Fallback 1-Finger Direct Zone Mode
+                if (closeEyeState.touchMode === '1finger') {
+                    if (e.touches.length >= 2) {
+                        handleCloseEyeTwoFingerTap();
+                        return;
+                    }
+                    const t = e.changedTouches[0];
+                    if (t) {
+                        const rect = padEl.getBoundingClientRect();
+                        const idx = Math.max(0, Math.min(3, Math.floor(((t.clientX - rect.left) / Math.max(1, rect.width)) * 4)));
+                        handleCloseEyeSlotTap(CLOSE_EYE_SLOTS[idx]);
+                    }
+                    return;
+                }
+
+                // Default 4-Finger Hold Blind Controller
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    const t = e.changedTouches[i];
+                    const slot = assignSlotForNewTouch(t.clientX, padEl);
+                    closeEyeState.activeTouches.set(t.identifier, { slot, x: t.clientX, y: t.clientY });
+                }
+
+                if (closeEyeState.phase === 'CALIBRATING') {
+                    if (closeEyeState.activeTouches.size >= 4) {
+                        calibrateCloseEyeAnchors(padEl);
+                        closeEyeState.phase = 'READY_TO_START';
+                        closeEyeState.gestureCycle = { active: false, startTs: 0, peakLifted: new Set() };
+                        playCloseEyeTone('locked');
+                        safeHaptic([30, 40, 50]);
+                        updateCloseEyeDOM();
+                        speakCloseEye(['Four fingers locked. A, B, C, D. Lift and tap any finger to start.']);
+                    } else {
+                        playCloseEyeTone('finger_touch');
+                        safeHaptic(12);
+                        updateCloseEyeDOM();
+                    }
+                    return;
+                }
+
+                // Completed a lift-and-tap cycle when all 4 fingers return!
+                if (closeEyeState.gestureCycle.active && closeEyeState.activeTouches.size >= 4) {
+                    const lifted = [...closeEyeState.gestureCycle.peakLifted];
+                    const dur = Date.now() - closeEyeState.gestureCycle.startTs;
+                    closeEyeState.gestureCycle = { active: false, startTs: 0, peakLifted: new Set() };
+
+                    if (lifted.length >= 3) {
+                        calibrateCloseEyeAnchors(padEl);
+                        handleCloseEyeFullRepeat(dur >= 1500);
+                    } else if (lifted.length === 2) {
+                        if (dur <= 2200) handleCloseEyeTwoFingerTap();
+                    } else if (lifted.length === 1) {
+                        if (dur <= 2800) handleCloseEyeSlotTap(lifted[0]);
+                    }
+                }
+                updateCloseEyeDOM();
+            };
+
+            const onTouchMove = (e) => {
+                if (!closeEyeState.active) return;
+                e.preventDefault();
+                if (closeEyeState.touchMode !== '4finger') return;
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    const t = e.changedTouches[i];
+                    const info = closeEyeState.activeTouches.get(t.identifier);
+                    if (info) { info.x = t.clientX; info.y = t.clientY; }
+                }
+            };
+
+            const onTouchEndOrCancel = (e) => {
+                if (!closeEyeState.active) return;
+                e.preventDefault();
+                if (closeEyeState.touchMode !== '4finger') return;
+                for (let i = 0; i < e.changedTouches.length; i++) {
+                    const t = e.changedTouches[i];
+                    const info = closeEyeState.activeTouches.get(t.identifier);
+                    closeEyeState.activeTouches.delete(t.identifier);
+                    if (info && closeEyeState.phase !== 'CALIBRATING' && closeEyeState.phase !== 'SESSION_DONE') {
+                        if (!closeEyeState.gestureCycle.active) {
+                            closeEyeState.gestureCycle = { active: true, startTs: Date.now(), peakLifted: new Set() };
+                        }
+                        closeEyeState.gestureCycle.peakLifted.add(info.slot);
+                    }
+                }
+                // Politely silence TTS if user takes entire hand off screen for > 1.2s
+                if (closeEyeState.activeTouches.size === 0 && closeEyeState.phase === 'READING_CARD') {
+                    if (closeEyeState.handOffPauseTimer) clearTimeout(closeEyeState.handOffPauseTimer);
+                    closeEyeState.handOffPauseTimer = setTimeout(() => {
+                        if (closeEyeState.active && closeEyeState.activeTouches.size === 0 && closeEyeState.isSpeaking) {
+                            stopCloseEyeSpeech();
+                            updateCloseEyeDOM();
+                        }
+                    }, 1200);
+                }
+                updateCloseEyeDOM();
+            };
+
+            padEl.addEventListener('touchstart', onTouchStart, { passive: false });
+            padEl.addEventListener('touchmove', onTouchMove, { passive: false });
+            padEl.addEventListener('touchend', onTouchEndOrCancel, { passive: false });
+            padEl.addEventListener('touchcancel', onTouchEndOrCancel, { passive: false });
+
+            // Desktop mouse click support inside columns (for testing or PC use; guarded against mobile synthetic clicks!)
+            padEl.addEventListener('click', (e) => {
+                if (!closeEyeState.active) return;
+                if (Date.now() - (closeEyeState.lastTouchTs || 0) < 700) return;
+                const col = e.target.closest('[data-ce-slot]');
+                if (!col) return;
+                const slot = col.getAttribute('data-ce-slot');
+                if (closeEyeState.phase === 'CALIBRATING') {
+                    closeEyeState.phase = 'READY_TO_START';
+                    playCloseEyeTone('locked');
+                    loadAndSpeakCurrentCloseEyeCard();
+                } else {
+                    handleCloseEyeSlotTap(slot);
+                }
+            });
+        }
+
+        function updateCloseEyeDOM() {
+            const overlay = document.getElementById('close-eye-overlay');
+            if (!overlay || !closeEyeState.active) return;
+            const S = closeEyeState;
+            const totalQ = (state.sessionData && state.sessionData.queue) ? state.sessionData.queue.length : 0;
+            const qNum = Math.min(totalQ, state.currentCardIndex + 1);
+            const data = (S.phase === 'READING_CARD') ? getCloseEyeCurrentCardSpokenData() : null;
+
+            const counterEl = document.getElementById('ce-counter');
+            if (counterEl) counterEl.textContent = `Card ${qNum}/${totalQ} • ✅ ${S.cardsDoneCount > 0 ? S.cardsCorrectCount : 0} • ❌ ${Math.max(0, S.cardsDoneCount - S.cardsCorrectCount)}`;
+
+            const modeBtn = document.getElementById('ce-mode-btn');
+            if (modeBtn) modeBtn.textContent = S.touchMode === '4finger' ? '🖐️ 4-Finger' : '👆 1-Finger';
+
+            const langBtn = document.getElementById('ce-lang-btn');
+            if (langBtn) langBtn.textContent = S.preferTaglish ? '🇵🇭 Taglish' : '🇺🇸 EN';
+
+            const rateBtn = document.getElementById('ce-rate-btn');
+            if (rateBtn) rateBtn.textContent = `${Number(S.rate).toFixed(2).replace(/0$/, '')}x`;
+
+            const portraitWarn = document.getElementById('ce-portrait-warn');
+            if (portraitWarn) {
+                const isPortrait = (window.innerHeight || 0) > (window.innerWidth || 0);
+                portraitWarn.style.display = isPortrait ? 'flex' : 'none';
+            }
+
+            const statusEl = document.getElementById('ce-status-bar');
+            if (statusEl) {
+                if (S.phase === 'CALIBRATING') {
+                    const held = Math.min(4, S.activeTouches.size);
+                    statusEl.innerHTML = `<span class="text-amber-300 font-black">🖐️ Place ALL 4 FINGERS on A, B, C, D (${held}/4 touching)</span> <span class="text-slate-400 hidden sm:inline">• Or tap 👆 1-Finger mode / click on PC</span>`;
+                } else if (S.phase === 'READY_TO_START') {
+                    statusEl.innerHTML = `<span class="text-emerald-300 font-black">✅ 4 FINGERS LOCKED!</span> <span class="text-slate-200">Lift &amp; tap ANY 1 finger to start Question 1!</span>`;
+                } else if (S.phase === 'READING_CARD') {
+                    const stemSnippet = data && data.rawStem ? escapeHTML(data.rawStem.slice(0, 120)) + (data.rawStem.length > 120 ? '…' : '') : '';
+                    const stageMsg = S.confirmStage === 2
+                        ? `<span class="text-amber-300 font-black">⚠️ FINAL ANSWER ${S.selectedSlot}? Tap ${S.selectedSlot} again to LOCK!</span>`
+                        : S.confirmStage === 1
+                            ? `<span class="text-cyan-300 font-black">🔊 Selected ${S.selectedSlot} — Tap ${S.selectedSlot} again to confirm, or another finger to switch</span>`
+                            : `<span class="text-indigo-300 font-bold">${S.isSpeaking ? '🔊 Reading...' : '🎧 Ready'}</span> <span class="text-slate-300">${stemSnippet}</span>`;
+                    statusEl.innerHTML = stageMsg;
+                } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
+                    const r = S.lastResult;
+                    statusEl.innerHTML = r.isCorrect
+                        ? `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level ${r.newLevel}!</span> <span class="text-slate-200">Lift &amp; tap any finger for next question</span>`
+                        : `<span class="text-rose-300 font-black">❌ WRONG (Back to Level 1) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer</span>`;
+                } else if (S.phase === 'SESSION_DONE') {
+                    statusEl.innerHTML = `<span class="text-emerald-300 font-black">🏆 SESSION COMPLETE! (${S.cardsCorrectCount}/${S.cardsDoneCount} correct)</span> <span class="text-slate-200">Tap anywhere to finish</span>`;
+                }
+            }
+
+            const heldSlots = new Set([...S.activeTouches.values()].map(v => v.slot));
+            CLOSE_EYE_SLOTS.forEach(slot => {
+                const col = document.getElementById(`ce-col-${slot}`);
+                if (!col) return;
+                const isHeld = heldSlots.has(slot);
+                const opt = data && data.options ? data.options.find(o => o.displayLetter === slot) : null;
+                let borderStyle = 'border-slate-800 bg-slate-900';
+                let badgeText = S.touchMode === '4finger' ? (isHeld ? '● FINGER DOWN' : '○ REST FINGER') : 'TAP TO SELECT';
+                let badgeCls = isHeld ? 'text-blue-400' : 'text-slate-500';
+
+                if (S.phase === 'CALIBRATING' || S.phase === 'READY_TO_START') {
+                    if (isHeld) {
+                        borderStyle = S.phase === 'READY_TO_START' ? 'border-emerald-500 bg-emerald-950/60' : 'border-blue-500 bg-blue-950/50';
+                        badgeText = S.phase === 'READY_TO_START' ? '✓ LOCKED • LIFT+TAP' : '● TOUCHING';
+                        badgeCls = S.phase === 'READY_TO_START' ? 'text-emerald-300' : 'text-blue-300';
+                    }
+                } else if (S.phase === 'READING_CARD') {
+                    if (S.selectedSlot === slot && S.confirmStage === 2) {
+                        borderStyle = 'border-amber-400 bg-amber-950/60';
+                        badgeText = 'FINAL ANSWER? TAP TO LOCK';
+                        badgeCls = 'text-amber-300';
+                    } else if (S.selectedSlot === slot && S.confirmStage === 1) {
+                        borderStyle = 'border-cyan-400 bg-cyan-950/60';
+                        badgeText = 'TAP AGAIN TO CONFIRM';
+                        badgeCls = 'text-cyan-300';
+                    } else if (isHeld) {
+                        borderStyle = 'border-indigo-700/80 bg-slate-900';
+                        badgeText = '● RESTING';
+                        badgeCls = 'text-indigo-400';
+                    }
+                } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
+                    if (slot === S.lastResult.correctLetter) {
+                        borderStyle = 'border-emerald-400 bg-emerald-950/70';
+                        badgeText = S.lastResult.isCorrect ? `✅ CORRECT • LVL ${S.lastResult.newLevel}` : '✅ TRUE ANSWER';
+                        badgeCls = 'text-emerald-300';
+                    } else if (!S.lastResult.isCorrect && slot === S.lastResult.chosenLetter) {
+                        borderStyle = 'border-rose-500 bg-rose-950/70';
+                        badgeText = '❌ YOUR ANSWER • LVL 1';
+                        badgeCls = 'text-rose-300';
+                    }
+                }
+
+                col.className = `flex flex-col items-center justify-between p-3 rounded-2xl border-2 transition-all duration-150 select-none ${borderStyle}`;
+                const badgeEl = document.getElementById(`ce-badge-${slot}`);
+                if (badgeEl) {
+                    badgeEl.className = `text-[10px] font-black uppercase tracking-wider text-center ${badgeCls}`;
+                    badgeEl.textContent = badgeText;
+                }
+                const previewEl = document.getElementById(`ce-preview-${slot}`);
+                if (previewEl) {
+                    if (S.phase === 'READING_CARD' && opt) {
+                        previewEl.textContent = opt.rawText.slice(0, 72) + (opt.rawText.length > 72 ? '…' : '');
+                    } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult && slot === S.lastResult.correctLetter) {
+                        previewEl.textContent = (S.lastResult.correctRawText || S.lastResult.correctText || '').slice(0, 72);
+                    } else {
+                        previewEl.textContent = '';
+                    }
+                }
+            });
+        }
+
+        window.toggleCloseEyeTouchMode = (e) => {
+            if (e) e.stopPropagation();
+            closeEyeState.touchMode = closeEyeState.touchMode === '4finger' ? '1finger' : '4finger';
+            closeEyeState.activeTouches.clear();
+            closeEyeState.gestureCycle = { active: false, startTs: 0, peakLifted: new Set() };
+            if (closeEyeState.touchMode === '1finger' && closeEyeState.phase === 'CALIBRATING') {
+                closeEyeState.phase = 'READY_TO_START';
+                speakCloseEye(['One finger mode active. Tap any zone A, B, C, or D to start.']);
+            } else if (closeEyeState.touchMode === '4finger' && closeEyeState.phase === 'READY_TO_START') {
+                closeEyeState.phase = 'CALIBRATING';
+                speakCloseEye(['Four finger mode active. Place all four fingers on the screen.']);
+            }
+            updateCloseEyeDOM();
+        };
+
+        window.toggleCloseEyeLanguage = (e) => {
+            if (e) e.stopPropagation();
+            closeEyeState.preferTaglish = !closeEyeState.preferTaglish;
+            updateCloseEyeDOM();
+            if (closeEyeState.phase === 'READING_CARD') {
+                speakCloseEyeFullCard(closeEyeState.preferTaglish ? 'Taglish mode.' : 'English mode.');
+            }
+        };
+
+        window.cycleCloseEyeRate = (e) => {
+            if (e) e.stopPropagation();
+            const speeds = [0.95, 1.1, 1.25, 1.4];
+            const curIdx = speeds.findIndex(v => Math.abs(v - closeEyeState.rate) < 0.05);
+            closeEyeState.rate = speeds[(curIdx + 1) % speeds.length];
+            state.ttsRate = closeEyeState.rate;
+            updateCloseEyeDOM();
+            playCloseEyeTone('tap_choice');
+            if (closeEyeState.phase === 'READING_CARD') {
+                speakCloseEyeQuestionOnly(`Speed ${closeEyeState.rate}x.`);
+            }
+        };
+
+        window.triggerCloseEyeRepeatQuestion = (e) => {
+            if (e) e.stopPropagation();
+            handleCloseEyeTwoFingerTap();
+        };
+
+        window.triggerCloseEyeRepeatAll = (e) => {
+            if (e) e.stopPropagation();
+            handleCloseEyeFullRepeat(false);
+        };
+
+        window.enterCloseEyeMode = (event) => {
+            if (event) event.stopPropagation();
+            if (!state.sessionData || !state.sessionData.queue || state.sessionData.queue.length === 0) {
+                showToast("Start a Review session first!", "error");
+                return;
+            }
+            if (state.sessionData.type !== 'review' && state.sessionData.type !== 'review_ahead') {
+                showToast("Close-Eye Mode is currently for Review sessions only.", "error");
+                return;
+            }
+
+            // Synchronously unlock mobile audio & SpeechSynthesis on direct user tap!
+            window.stopTTS(true);
+            ensureCloseEyeAudioCtx();
+            if ('speechSynthesis' in window) {
+                try {
+                    const u = new SpeechSynthesisUtterance('');
+                    u.volume = 0;
+                    window.speechSynthesis.speak(u);
+                } catch (e) {}
+            }
+
+            clearInterval(timerInterval);
+
+            // Reset Close-Eye engine state
+            closeEyeState.active = true;
+            closeEyeState.phase = 'CALIBRATING';
+            closeEyeState.touchMode = '4finger';
+            closeEyeState.preferTaglish = Boolean(state.showTaglishSimplified);
+            closeEyeState.rate = Math.min(1.4, Math.max(0.9, Number(state.ttsRate) || 1.1));
+            closeEyeState.activeTouches.clear();
+            closeEyeState.anchorX = { A: 0.125, B: 0.375, C: 0.625, D: 0.875 };
+            closeEyeState.gestureCycle = { active: false, startTs: 0, peakLifted: new Set() };
+            closeEyeState.selectedSlot = null;
+            closeEyeState.confirmStage = 0;
+            closeEyeState.lastResult = null;
+            closeEyeState.cardsDoneCount = 0;
+            closeEyeState.cardsCorrectCount = 0;
+
+            // Request Screen Wake Lock so screen stays awake while eyes are closed
+            if (navigator.wakeLock && navigator.wakeLock.request) {
+                navigator.wakeLock.request('screen').then(wl => {
+                    closeEyeState.wakeLock = wl;
+                }).catch(() => {});
+            }
+
+            // Try Fullscreen + Landscape Lock (gracefully ignored if browser restricts)
+            try {
+                const rootEl = document.documentElement;
+                if (rootEl && rootEl.requestFullscreen && !document.fullscreenElement) {
+                    rootEl.requestFullscreen().then(() => {
+                        if (screen.orientation && screen.orientation.lock) {
+                            screen.orientation.lock('landscape').catch(() => {});
+                        }
+                    }).catch(() => {});
+                } else if (screen.orientation && screen.orientation.lock) {
+                    screen.orientation.lock('landscape').catch(() => {});
+                }
+            } catch (e) {}
+
+            // Mount ONE persistent OLED-black full-screen overlay directly on document.body (ZERO DOM wipe between cards!)
+            const existing = document.getElementById('close-eye-overlay');
+            if (existing) existing.remove();
+            const overlay = document.createElement('div');
+            overlay.id = 'close-eye-overlay';
+            overlay.className = 'fixed inset-0 z-[120] bg-slate-950 text-slate-100 flex flex-col select-none';
+            overlay.style.cssText = 'touch-action: none; -webkit-user-select: none; -webkit-touch-callout: none;';
+            overlay.innerHTML = `
+                <!-- Slim Top Control Bar (Outside 4-Finger Pad) -->
+                <div class="flex items-center justify-between gap-2 px-3 py-2 bg-slate-900 border-b border-slate-800 shrink-0 text-xs">
+                    <div class="flex items-center gap-2 min-w-0">
+                        <span class="font-black text-indigo-400 flex items-center gap-1.5 shrink-0"><i class="ph-fill ph-eye-closed text-base"></i> Close-Eye</span>
+                        <span id="ce-counter" class="font-mono font-bold text-slate-300 truncate"></span>
+                    </div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        <button type="button" id="ce-mode-btn" onclick="window.toggleCloseEyeTouchMode(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]"></button>
+                        <button type="button" id="ce-lang-btn" onclick="window.toggleCloseEyeLanguage(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]"></button>
+                        <button type="button" id="ce-rate-btn" onclick="window.cycleCloseEyeRate(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-cyan-300 border border-slate-700 font-mono font-bold text-[11px]"></button>
+                        <button type="button" onclick="window.triggerCloseEyeRepeatQuestion(event)" class="hidden sm:inline-flex px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]" title="Repeat Question Only (2-Finger Lift+Tap or R)">🔁 Q</button>
+                        <button type="button" onclick="window.triggerCloseEyeRepeatAll(event)" class="hidden sm:inline-flex px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]" title="Repeat Question + Choices (4-Finger Pat or F)">🔁 All</button>
+                        <button type="button" onclick="window.exitCloseEyeMode(false)" class="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-black text-[11px]">✕ Exit</button>
+                    </div>
+                </div>
+
+                <!-- Landscape Hint (Shown only if currently Portrait; non-blocking!) -->
+                <div id="ce-portrait-warn" style="display:none;" class="px-3 py-1.5 bg-amber-950/80 border-b border-amber-700/50 text-amber-200 text-[11px] font-bold items-center justify-center gap-2 shrink-0">
+                    <i class="ph-bold ph-device-rotate text-sm"></i>
+                    <span>Tip: I-rotate sa <b>Landscape</b> para mas kasya ang 4 fingers (A–D) — pero gumagana na rin ito kahit ngayon!</span>
+                </div>
+
+                <!-- Live Status & Blind Gesture Cheat Strip -->
+                <div class="px-3 py-1.5 bg-slate-900/70 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+                    <div id="ce-status-bar" class="truncate"></div>
+                    <div class="text-[10px] font-bold text-slate-400 hidden md:block shrink-0">
+                        1 finger = Choice / Confirm / Next • 2 fingers = Repeat Question • 4 fingers = Repeat Q+Choices
+                    </div>
+                </div>
+
+                <!-- 4-Column Landscape Multi-Touch Pad (A | B | C | D) -->
+                <div id="close-eye-pad" class="flex-1 grid grid-cols-4 gap-2 p-2.5" style="touch-action: none;">
+                    ${CLOSE_EYE_SLOTS.map(slot => `
+                        <div id="ce-col-${slot}" data-ce-slot="${slot}" class="flex flex-col items-center justify-between p-3 rounded-2xl border-2 border-slate-800 bg-slate-900 select-none">
+                            <span id="ce-badge-${slot}" class="text-[10px] font-black uppercase tracking-wider text-slate-500 text-center">○ REST FINGER</span>
+                            <div class="text-5xl md:text-7xl font-black font-mono text-slate-200 tracking-tight pointer-events-none">${slot}</div>
+                            <div id="ce-preview-${slot}" class="text-[11px] text-slate-400 font-semibold text-center line-clamp-2 min-h-[28px] pointer-events-none"></div>
+                        </div>
+                    `).join('')}
+                </div>
+            `;
+            document.body.appendChild(overlay);
+
+            const padEl = document.getElementById('close-eye-pad');
+            if (padEl) bindCloseEyePadEvents(padEl);
+
+            // PC / Keyboard accessibility shortcuts
+            closeEyeState.keydownHandler = (e) => {
+                if (!closeEyeState.active) return;
+                if (e.code === 'Escape') { e.preventDefault(); window.exitCloseEyeMode(false); return; }
+                if (e.code === 'KeyA' || e.code === 'Digit1') { e.preventDefault(); handleCloseEyeSlotTap('A'); return; }
+                if (e.code === 'KeyB' || e.code === 'Digit2') { e.preventDefault(); handleCloseEyeSlotTap('B'); return; }
+                if (e.code === 'KeyC' || e.code === 'Digit3') { e.preventDefault(); handleCloseEyeSlotTap('C'); return; }
+                if (e.code === 'KeyD' || e.code === 'Digit4') { e.preventDefault(); handleCloseEyeSlotTap('D'); return; }
+                if (e.code === 'KeyR') { e.preventDefault(); handleCloseEyeTwoFingerTap(); return; }
+                if (e.code === 'KeyF') { e.preventDefault(); handleCloseEyeFullRepeat(false); return; }
+                if (e.code === 'Space' || e.code === 'Enter') {
+                    e.preventDefault();
+                    if (closeEyeState.phase === 'CALIBRATING') {
+                        closeEyeState.phase = 'READY_TO_START';
+                        playCloseEyeTone('locked');
+                        loadAndSpeakCurrentCloseEyeCard();
+                    } else if (closeEyeState.phase === 'READY_TO_START' || closeEyeState.phase === 'RESULT_FEEDBACK' || closeEyeState.phase === 'SESSION_DONE') {
+                        handleCloseEyeSlotTap('A');
+                    }
+                }
+            };
+            document.addEventListener('keydown', closeEyeState.keydownHandler);
+
+            closeEyeState.orientationHandler = () => updateCloseEyeDOM();
+            window.addEventListener('resize', closeEyeState.orientationHandler);
+
+            updateCloseEyeDOM();
+            playCloseEyeTone('tap_choice');
+            speakCloseEye(['Close eye mode ready. Place all four fingers on the screen for A, B, C, and D.']);
+        };
+
+        window.startCloseEyeReviewSession = (type = 'review') => {
+            window.startSession(type);
+            if (state.currentView === 'session' && state.sessionData && state.sessionData.queue.length > 0) {
+                window.enterCloseEyeMode();
+            }
+        };
+
+        window.exitCloseEyeMode = (completedNaturally = false) => {
+            if (!closeEyeState.active) return;
+            stopCloseEyeSpeech();
+            if (closeEyeState.handOffPauseTimer) {
+                clearTimeout(closeEyeState.handOffPauseTimer);
+                closeEyeState.handOffPauseTimer = null;
+            }
+            closeEyeState.active = false;
+            closeEyeState.activeTouches.clear();
+
+            if (closeEyeState.keydownHandler) {
+                document.removeEventListener('keydown', closeEyeState.keydownHandler);
+                closeEyeState.keydownHandler = null;
+            }
+            if (closeEyeState.orientationHandler) {
+                window.removeEventListener('resize', closeEyeState.orientationHandler);
+                closeEyeState.orientationHandler = null;
+            }
+            if (closeEyeState.wakeLock) {
+                try { closeEyeState.wakeLock.release(); } catch (e) {}
+                closeEyeState.wakeLock = null;
+            }
+            try {
+                if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock();
+                if (document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+            } catch (e) {}
+
+            const overlay = document.getElementById('close-eye-overlay');
+            if (overlay) overlay.remove();
+
+            if (completedNaturally) {
+                window.endSession(true);
+            } else if (state.sessionData) {
+                if (state.currentCardIndex >= state.sessionData.queue.length) {
+                    window.endSession(true);
+                } else {
+                    state.timeLeft = state.timePerCard;
+                    initCardSessionState();
+                    renderApp();
+                    manageTimer();
+                }
+            }
+        };
+
         // --- PARKING LOT FLAG & UPGRADED EXCEL EXPORT ---
         window.toggleParkingLot = (termId, event) => {
             if (event) event.stopPropagation();
@@ -6550,8 +7510,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
 
         // --- STREAMING_CHUNK:Keyboard Shortcuts ---
         document.addEventListener('keydown', (e) => {
-            // Ignore keypresses if the user is typing in an input or textarea
+            // Ignore keypresses if the user is typing in an input or textarea or Close-Eye Mode is handling keys
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+            if (typeof closeEyeState !== 'undefined' && closeEyeState.active) return;
 
             // Only trigger during an active session
             if (state.currentView !== 'session' || !state.sessionData || state.editingTermId) return;
@@ -6957,7 +7918,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
                                 <button type="button" onclick="window.setQueueMode('random')" class="flex-1 py-1.5 px-2 rounded-lg transition-all ${state.queueMode === 'random' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Classic shuffled order">🔀 Random</button>
                             </div>
                         </div>
-                        <button onclick="window.startSession('review')" ${dueTerms.length === 0 ? 'disabled' : ''} class="duo-btn w-full bg-emerald-500 hover:bg-emerald-600 border-emerald-700 disabled:bg-slate-200 disabled:border-slate-300 disabled:text-slate-400 text-white font-black py-3 rounded-2xl flex items-center justify-center gap-2"><i class="ph-fill ph-play"></i> Start Review</button>
+                        <div class="space-y-2">
+                            <button onclick="window.startSession('review')" ${dueTerms.length === 0 ? 'disabled' : ''} class="duo-btn w-full bg-emerald-500 hover:bg-emerald-600 border-emerald-700 disabled:bg-slate-200 disabled:border-slate-300 disabled:text-slate-400 text-white font-black py-3 rounded-2xl flex items-center justify-center gap-2"><i class="ph-fill ph-play"></i> Start Review</button>
+                            <button type="button" onclick="window.startCloseEyeReviewSession('review')" ${dueTerms.length === 0 ? 'disabled' : ''} class="w-full py-2 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 text-indigo-700 border border-indigo-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95" title="Landscape 4-Finger Audio Review (Eyes Closed • Correct +1 / Wrong Lvl 1)">
+                                <i class="ph-fill ph-eye-closed text-sm"></i> Close-Eye Audio Review
+                            </button>
+                        </div>
                     </div>
 
                     <!-- Ahead -->
@@ -10398,6 +11364,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
                                     <i class="${state.ttsState === 'speaking' ? 'ph-fill ph-stop-circle' : state.ttsState === 'preparing' ? 'ph-bold ph-spinner-gap animate-spin' : 'ph-fill ph-speaker-high'} text-sm"></i>
                                     <span>${state.ttsState === 'speaking' ? 'Stop' : state.ttsState === 'preparing' ? 'Prep...' : 'Listen'}</span>
                                 </button>
+                                ${(state.sessionData.type === 'review' || state.sessionData.type === 'review_ahead') ? `
+                                <button type="button" onclick="window.enterCloseEyeMode(event)" class="px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 transition-all active:scale-95 bg-slate-900 hover:bg-slate-800 text-white border border-slate-700 shadow-sm" title="Switch to Landscape 4-Finger Close-Eye Audio Review">
+                                    <i class="ph-fill ph-eye-closed text-sm text-indigo-300"></i>
+                                    <span>Close-Eye</span>
+                                </button>
+                                ` : ''}
                                 ${!isCommunityTry ? `
                                 <button type="button" onclick="window.copyCurrentCardTtsText(event)" class="p-1.5 rounded-lg text-xs font-bold bg-slate-100 hover:bg-indigo-50 text-slate-500 hover:text-indigo-700 border border-transparent hover:border-indigo-200 transition-all active:scale-95" title="Copy clean TTS-ready script (Question + Choices A–D) to paste into Gemini / external TTS app">
                                     <i class="ph-bold ph-copy text-sm"></i>
