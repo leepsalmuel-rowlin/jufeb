@@ -5502,56 +5502,225 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             return (h >>> 0).toString(36);
         }
 
-        // Built-in ME / LaTeX / Number-to-Words Local TTS Cleaner (0 quota, instant fallback)
+        // Built-in Engineering-Grade ME / LaTeX / Number / Unit Local TTS Cleaner (0 quota, instant fallback & final syntax sanitizer)
         function intToEnglishWords(n) {
-            const num = parseInt(n, 10);
-            if (isNaN(num) || num < 0 || num > 9999) return String(n);
+            const num = parseInt(String(n).replace(/,/g, ''), 10);
+            if (isNaN(num)) return String(n);
+            if (num < 0) return 'negative ' + intToEnglishWords(Math.abs(num));
+            if (num > 999999999) return String(num);
             const ones = ['zero','one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen'];
             const tens = ['','','twenty','thirty','forty','fifty','sixty','seventy','eighty','ninety'];
             if (num < 20) return ones[num];
             if (num < 100) return tens[Math.floor(num / 10)] + (num % 10 ? ' ' + ones[num % 10] : '');
             if (num < 1000) return ones[Math.floor(num / 100)] + ' hundred' + (num % 100 ? ' ' + intToEnglishWords(num % 100) : '');
-            return ones[Math.floor(num / 1000)] + ' thousand' + (num % 1000 ? ' ' + intToEnglishWords(num % 1000) : '');
+            if (num < 1000000) return intToEnglishWords(Math.floor(num / 1000)) + ' thousand' + (num % 1000 ? ' ' + intToEnglishWords(num % 1000) : '');
+            return intToEnglishWords(Math.floor(num / 1000000)) + ' million' + (num % 1000000 ? ' ' + intToEnglishWords(num % 1000000) : '');
+        }
+
+        function digitsToSpokenSequence(decStr) {
+            const dMap = ['zero','one','two','three','four','five','six','seven','eight','nine'];
+            return String(decStr).split('').map(ch => (ch >= '0' && ch <= '9') ? dMap[Number(ch)] : ch).join(' ');
+        }
+
+        function decimalToEnglishWords(rawNum) {
+            const cleaned = String(rawNum).replace(/,/g, '').trim();
+            const isNeg = cleaned.startsWith('-');
+            const absStr = isNeg ? cleaned.slice(1) : cleaned;
+            const parts = absStr.split('.');
+            const intPart = intToEnglishWords(parts[0] || '0');
+            if (parts.length === 1 || !parts[1]) return (isNeg ? 'negative ' : '') + intPart;
+            return `${isNeg ? 'negative ' : ''}${intPart} point ${digitsToSpokenSequence(parts[1])}`;
+        }
+
+        // Final residual syntax & unit guard (runs on BOTH local fallback AND AI-polished TTS scripts so ZERO raw syntax leaks to audio!)
+        function sanitizeSpokenResidual(text) {
+            let s = String(text || '');
+            s = s.replace(/&amp;/gi, ' and ').replace(/&deg;/gi, ' degrees ').replace(/&times;/gi, ' times ').replace(/&divide;/gi, ' divided by ')
+                 .replace(/&plusmn;/gi, ' plus or minus ').replace(/&le;/gi, ' less than or equal to ').replace(/&ge;/gi, ' greater than or equal to ')
+                 .replace(/&ne;/gi, ' not equal to ').replace(/&nbsp;/gi, ' ').replace(/<[^>]+>/g, ' ');
+            s = s.replace(/\[Choices\]:?/gi, ' ').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*\n]+)\*/g, '$1')
+                 .replace(/`([^`]+)`/g, '$1').replace(/__([^_]+)__/g, '$1').replace(/---+/g, ', ');
+            s = s.replace(/\$\$|\$|\\\(|\\\)|\\\[|\\\]/g, ' ');
+            s = s.replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1 over $2');
+            s = s.replace(/\\sqrt\{([^}]+)\}/g, 'square root of $1');
+            s = s.replace(/\\(?:text|mathrm|mathbf|operatorname)\{([^}]+)\}/g, '$1');
+            const latexResidualMap = {
+                '\\eta': 'eta', '\\tau': 'tau', '\\sigma': 'sigma', '\\theta': 'theta', '\\rho': 'rho',
+                '\\pi': 'pi', '\\alpha': 'alpha', '\\beta': 'beta', '\\gamma': 'gamma', '\\omega': 'omega',
+                '\\Omega': 'ohms', '\\Delta': 'delta', '\\delta': 'delta', '\\mu': 'mu', '\\lambda': 'lambda',
+                '\\phi': 'phi', '\\epsilon': 'epsilon', '\\nu': 'nu', '\\times': 'times', '\\cdot': 'times',
+                '\\div': 'divided by', '\\pm': 'plus or minus', '\\approx': 'approximately',
+                '\\neq': 'not equal to', '\\ne': 'not equal to', '\\leq': 'less than or equal to', '\\le': 'less than or equal to',
+                '\\geq': 'greater than or equal to', '\\ge': 'greater than or equal to',
+                '\\circ': 'degrees', '\\degree': 'degrees', '\\infty': 'infinity', '\\left': '', '\\right': ''
+            };
+            Object.keys(latexResidualMap).forEach(k => { s = s.split(k).join(' ' + latexResidualMap[k] + ' '); });
+            s = s.replace(/\\[A-Za-z]+/g, ' ');
+            const uniMap = {
+                'η': 'eta', 'τ': 'tau', 'σ': 'sigma', 'θ': 'theta', 'ρ': 'rho', 'π': 'pi',
+                'α': 'alpha', 'β': 'beta', 'γ': 'gamma', 'ω': 'omega', 'Ω': 'ohms',
+                'Δ': 'delta', 'δ': 'delta', 'μ': 'micro', 'λ': 'lambda', 'φ': 'phi', 'ε': 'epsilon',
+                '×': ' times ', '÷': ' divided by ', '±': ' plus or minus ', '≤': ' less than or equal to ',
+                '≥': ' greater than or equal to ', '≠': ' not equal to ', '≈': ' approximately ',
+                '√': ' square root of ', '∞': ' infinity ', '²': ' squared ', '³': ' cubed '
+            };
+            Object.keys(uniMap).forEach(ch => { s = s.split(ch).join(' ' + uniMap[ch] + ' '); });
+            s = s.replace(/\^\{?(-?\d+)\}?/g, (m, exp) => exp === '2' ? ' squared' : exp === '3' ? ' cubed' : ` to the power of ${intToEnglishWords(exp)}`);
+            // Expand any lingering abbreviated ME units even if AI missed one
+            s = s.replace(/(\d)(°\s*[CFRK]\b|°|%|GPa|MPa|kPa|psia|psig|psi|ksi|mmHg|inHg|kW|MW|kJ|MJ|kN|rpm|CFM|GPM|BHP|IHP|Hz|kHz|MHz)/gi, '$1 $2');
+            s = s.replace(/°\s*C\b/gi, ' degrees Celsius').replace(/°\s*F\b/gi, ' degrees Fahrenheit').replace(/°\s*R\b/gi, ' degrees Rankine').replace(/°/g, ' degrees');
+            s = s.replace(/\bGPa\b/g, 'gigapascals').replace(/\bMPa\b/g, 'megapascals').replace(/\bkPa\b/g, 'kilopascals');
+            s = s.replace(/\bpsia\b/gi, 'P S I absolute').replace(/\bpsig\b/gi, 'P S I gauge').replace(/\bpsi\b/gi, 'P S I').replace(/\bksi\b/gi, 'K S I');
+            s = s.replace(/\bkW\b/g, 'kilowatts').replace(/\bMW\b/g, 'megawatts').replace(/\bkJ\b/g, 'kilojoules').replace(/\bkN\b/g, 'kilonewtons').replace(/\brpm\b/gi, 'R P M');
+            s = s.replace(/[_\\{}[\]|~^*`#<>]/g, ' ');
+            return s.replace(/\s+,/g, ',').replace(/\s+\./g, '.').replace(/\s+/g, ' ').trim();
         }
 
         function localCleanForTTS(raw) {
             let s = normalizeLatexText(raw || '');
-            // Strip markdown formatting
-            s = s.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/---+/g, '. ');
-            // Remove leading question numbering like "123."
             s = s.replace(/^\s*\d+\.\s*/, '');
-            // Convert common LaTeX constructs into natural speech
+            s = s.replace(/\[Choices\]:?/gi, ' ').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*\n]+)\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/---+/g, '. ');
             s = s.replace(/\$\$|\$|\\\(|\\\)|\\\[|\\\]/g, ' ');
             s = s.replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1 over $2');
             s = s.replace(/\\sqrt\{([^}]+)\}/g, 'square root of $1');
-            s = s.replace(/\\text\{([^}]+)\}/g, '$1').replace(/\\mathrm\{([^}]+)\}/g, '$1').replace(/\\mathbf\{([^}]+)\}/g, '$1');
-            s = s.replace(/\^2\b/g, ' squared').replace(/\^3\b/g, ' cubed').replace(/\^\{2\}/g, ' squared').replace(/\^\{3\}/g, ' cubed');
+            s = s.replace(/\\(?:text|mathrm|mathbf|operatorname)\{([^}]+)\}/g, '$1');
+            s = s.replace(/\^\{?2\}?(?![0-9A-Za-z])/g, ' squared').replace(/\^\{?3\}?(?![0-9A-Za-z])/g, ' cubed');
             s = s.replace(/\^\{([^}]+)\}/g, ' to the power of $1');
             s = s.replace(/_\{([^}]+)\}/g, ' $1').replace(/_([A-Za-z0-9])/g, ' $1');
-            // Greek & math commands
-            const latexMap = {
-                '\\eta': 'eta', '\\tau': 'tau', '\\sigma': 'sigma', '\\theta': 'theta', '\\rho': 'rho',
-                '\\pi': 'pi', '\\alpha': 'alpha', '\\beta': 'beta', '\\gamma': 'gamma', '\\omega': 'omega',
-                '\\Delta': 'delta', '\\delta': 'delta', '\\mu': 'mu', '\\lambda': 'lambda', '\\phi': 'phi',
-                '\\times': 'times', '\\cdot': 'times', '\\pm': 'plus or minus', '\\approx': 'approximately',
-                '\\neq': 'not equal to', '\\leq': 'less than or equal to', '\\geq': 'greater than or equal to',
-                '\\circ': 'degrees', '\\degree': 'degrees', '\\infty': 'infinity', '\\left': '', '\\right': ''
-            };
-            Object.keys(latexMap).forEach(k => {
-                s = s.split(k).join(' ' + latexMap[k] + ' ');
-            });
-            s = s.replace(/\\[A-Za-z]+/g, ' ').replace(/[{}]/g, ' ');
-            // Common ME units & symbols
-            s = s.replace(/°\s*C\b/gi, ' degrees Celsius').replace(/°\s*F\b/gi, ' degrees Fahrenheit').replace(/°/g, ' degrees');
-            s = s.replace(/\bMPa\b/g, 'megapascals').replace(/\bkPa\b/g, 'kilopascals').replace(/\bGPa\b/g, 'gigapascals');
-            s = s.replace(/\bkW\b/g, 'kilowatts').replace(/\bMW\b/g, 'megawatts').replace(/\bkJ\b/g, 'kilojoules');
-            s = s.replace(/\bkN\b/g, 'kilonewtons').replace(/\brpm\b/gi, 'R P M').replace(/\bpsi\b/gi, 'P S I');
-            s = s.replace(/\bm\/s\b/g, 'meters per second').replace(/\bkg\/m3\b/gi, 'kilograms per cubic meter');
+
+            // Separate glued numbers and units (e.g., "30MPa" -> "30 MPa", "25°C" -> "25 °C", "9.81m/s^2" -> "9.81 m/s^2")
+            s = s.replace(/(\d)(°\s*[CFRK]\b|°|%|GPa|MPa|kPa|Pa|psia|psig|psi|ksi|atm|mmHg|inHg|MW|kW|MJ|kJ|MN|kN|lbf|lbm|lbs|lb|kg|mm|cm|km|rpm|CFM|GPM|BHP|IHP|hp|Hz|kHz|MHz|m\/s|ft\/s|N·m|N-m)/gi, '$1 $2');
+
+            // Scientific notation BEFORE general number conversion (e.g., 1.5 x 10^-3, 2.4e6, 10^5)
+            s = s.replace(/(-?\d+(?:\.\d+)?)\s*(?:x|×|\*|\\times|\\cdot)\s*10\s*(?:\^|\*\*)\s*\{?(-?\d+)\}?/gi,
+                (_, coeff, exp) => `${decimalToEnglishWords(coeff)} times ten to the power of ${intToEnglishWords(exp)}`);
+            s = s.replace(/(-?\d+(?:\.\d+)?)[eE]([+-]?\d+)\b/g,
+                (_, coeff, exp) => `${decimalToEnglishWords(coeff)} times ten to the power of ${intToEnglishWords(exp)}`);
+            s = s.replace(/\b10\s*(?:\^|\*\*)\s*\{?(-?\d+)\}?/g,
+                (_, exp) => `ten to the power of ${intToEnglishWords(exp)}`);
+
+            // Compound Mechanical Engineering Units FIRST (longest matches before short units!)
+            const compoundUnits = [
+                [/kJ\s*\/\s*\(?kg\s*[-·.\s]\s*K\)?/gi, 'kilojoules per kilogram Kelvin'],
+                [/J\s*\/\s*\(?kg\s*[-·.\s]\s*K\)?/gi, 'joules per kilogram Kelvin'],
+                [/BTU\s*\/\s*\(?lbm?\s*[-·.\s]\s*°?\s*R\)?/gi, 'B T U per pound Rankine'],
+                [/BTU\s*\/\s*\(?lbm?\s*[-·.\s]\s*°?\s*F\)?/gi, 'B T U per pound degree Fahrenheit'],
+                [/BTU\s*\/\s*(?:hr|h)\b/gi, 'B T U per hour'],
+                [/BTU\s*\/\s*(?:lbm|lb)\b/gi, 'B T U per pound'],
+                [/W\s*\/\s*\(?m\^?2\s*[-·.\s]\s*K\)?/gi, 'watts per square meter Kelvin'],
+                [/W\s*\/\s*\(?m\s*[-·.\s]\s*K\)?/gi, 'watts per meter Kelvin'],
+                [/\bm\s*\/\s*s(?:\^?2|²|\s+squared)\b/gi, 'meters per second squared'],
+                [/\bft\s*\/\s*s(?:\^?2|²|\s+squared)\b/gi, 'feet per second squared'],
+                [/\bm(?:\^?3|³|\s+cubed)\s*\/\s*s\b/gi, 'cubic meters per second'],
+                [/\bm(?:\^?3|³|\s+cubed)\s*\/\s*min\b/gi, 'cubic meters per minute'],
+                [/\bft(?:\^?3|³|\s+cubed)\s*\/\s*min\b/gi, 'cubic feet per minute'],
+                [/\bft(?:\^?3|³|\s+cubed)\s*\/\s*s\b/gi, 'cubic feet per second'],
+                [/\bkg\s*\/\s*m(?:\^?3|³|3|\s+cubed)\b/gi, 'kilograms per cubic meter'],
+                [/\blbm?\s*\/\s*ft(?:\^?3|³|3|\s+cubed)\b/gi, 'pounds per cubic foot'],
+                [/\bkg\s*\/\s*s\b/gi, 'kilograms per second'],
+                [/\bkg\s*\/\s*(?:hr|h)\b/gi, 'kilograms per hour'],
+                [/\blbm?\s*\/\s*s\b/gi, 'pounds per second'],
+                [/\blbm?\s*\/\s*(?:hr|h)\b/gi, 'pounds per hour'],
+                [/\bkJ\s*\/\s*kg\b/gi, 'kilojoules per kilogram'],
+                [/\bkJ\s*\/\s*s\b/gi, 'kilojoules per second'],
+                [/\bkW\s*[-·]?\s*(?:hr|h)\b/gi, 'kilowatt hours'],
+                [/\bN\s*\/\s*mm(?:\^?2|²|2|\s+squared)\b/gi, 'newtons per square millimeter'],
+                [/\bN\s*\/\s*m(?:\^?2|²|2|\s+squared)\b/gi, 'newtons per square meter'],
+                [/\blbf?\s*\/\s*in(?:\^?2|²|2|\s+squared)\b/gi, 'pounds per square inch'],
+                [/\bkN\s*[-·]\s*m\b/g, 'kilonewton meters'],
+                [/\bN\s*[-·]\s*m\b/g, 'newton meters'],
+                [/\b(?:ft\s*[-·]\s*lbf?|lbf?\s*[-·]\s*ft)\b/gi, 'foot pounds'],
+                [/\b(?:in\s*[-·]\s*lbf?|lbf?\s*[-·]\s*in)\b/gi, 'inch pounds'],
+                [/\bm\s*\/\s*s\b/gi, 'meters per second'],
+                [/\bft\s*\/\s*s\b/gi, 'feet per second'],
+                [/\bft\s*\/\s*min\b/gi, 'feet per minute'],
+                [/\bkm\s*\/\s*(?:hr|h)\b/gi, 'kilometers per hour'],
+                [/\brad\s*\/\s*s\b/gi, 'radians per second'],
+                [/\brev\s*\/\s*min\b/gi, 'revolutions per minute'],
+                [/\bmm(?:\^?2|²|\s+squared)\b/gi, 'square millimeters'],
+                [/\bcm(?:\^?2|²|\s+squared)\b/gi, 'square centimeters'],
+                [/\bm(?:\^?2|²|\s+squared)\b/gi, 'square meters'],
+                [/\bin(?:\^?2|²|\s+squared)\b/gi, 'square inches'],
+                [/\bft(?:\^?2|²|\s+squared)\b/gi, 'square feet'],
+                [/\bmm(?:\^?3|³|\s+cubed)\b/gi, 'cubic millimeters'],
+                [/\bcm(?:\^?3|³|\s+cubed)\b/gi, 'cubic centimeters'],
+                [/\bm(?:\^?3|³|\s+cubed)\b/gi, 'cubic meters'],
+                [/\bin(?:\^?3|³|\s+cubed)\b/gi, 'cubic inches'],
+                [/\bft(?:\^?3|³|\s+cubed)\b/gi, 'cubic feet']
+            ];
+            compoundUnits.forEach(([rx, rep]) => { s = s.replace(rx, ' ' + rep + ' '); });
+
+            // Temperatures & standalone units
+            s = s.replace(/°\s*C\b/gi, ' degrees Celsius').replace(/°\s*F\b/gi, ' degrees Fahrenheit')
+                 .replace(/°\s*R\b/gi, ' degrees Rankine').replace(/°\s*K\b/gi, ' Kelvin').replace(/°/g, ' degrees');
+            s = s.replace(/\bGPa\b/g, 'gigapascals').replace(/\bMPa\b/g, 'megapascals').replace(/\bkPa\b/g, 'kilopascals').replace(/\bPa\b/g, 'pascals');
+            s = s.replace(/\bpsia\b/gi, 'P S I absolute').replace(/\bpsig\b/gi, 'P S I gauge').replace(/\bpsi\b/gi, 'P S I').replace(/\bksi\b/gi, 'K S I');
+            s = s.replace(/\bmmHg\b/gi, 'millimeters of mercury').replace(/\binHg\b/gi, 'inches of mercury').replace(/\batm\b/g, 'atmospheres');
+            s = s.replace(/\bMW\b/g, 'megawatts').replace(/\bkW\b/g, 'kilowatts').replace(/\bMJ\b/g, 'megajoules').replace(/\bkJ\b/g, 'kilojoules');
+            s = s.replace(/\bMN\b/g, 'meganewtons').replace(/\bkN\b/g, 'kilonewtons').replace(/\bBTU\b/gi, 'B T U');
+            s = s.replace(/\blbf\b/gi, 'pound force').replace(/\blbm\b/gi, 'pound mass').replace(/\blbs\b/gi, 'pounds').replace(/\blb\b/gi, 'pounds');
+            s = s.replace(/\bkg\b/gi, 'kilograms').replace(/\bmm\b/gi, 'millimeters').replace(/\bcm\b/gi, 'centimeters').replace(/\bkm\b/gi, 'kilometers');
+            s = s.replace(/\brpm\b/gi, 'R P M').replace(/\bCFM\b/g, 'C F M').replace(/\bGPM\b/g, 'G P M').replace(/\bBHP\b/g, 'brake horsepower').replace(/\bIHP\b/g, 'indicated horsepower').replace(/\bhp\b/gi, 'horsepower');
+            s = s.replace(/\bMHz\b/g, 'megahertz').replace(/\bkHz\b/g, 'kilohertz').replace(/\bHz\b/g, 'hertz');
+            s = s.replace(/\bTOR\b/g, 'tons of refrigeration').replace(/\bCOP\b/g, 'C O P').replace(/\bNPSH\b/g, 'N P S H');
+            s = s.replace(/\bAISI\b/g, 'A I S I').replace(/\bASME\b/g, 'A S M E').replace(/\bASTM\b/g, 'A S T M').replace(/\bSAE\b/g, 'S A E');
+
+            // Number-preceded ambiguous short units (safe: never corrupts normal words like "in the")
+            s = s.replace(/(\d+(?:\.\d+)?)\s+in\b/g, '$1 inches')
+                 .replace(/(\d+(?:\.\d+)?)\s+ft\b/gi, '$1 feet')
+                 .replace(/(\d+(?:\.\d+)?)\s+m\b/g, '$1 meters')
+                 .replace(/(\d+(?:\.\d+)?)\s+W\b/g, '$1 watts')
+                 .replace(/(\d+(?:\.\d+)?)\s+N\b/g, '$1 newtons')
+                 .replace(/(\d+(?:\.\d+)?)\s+J\b/g, '$1 joules')
+                 .replace(/(\d+(?:\.\d+)?)\s+K\b/g, '$1 Kelvin')
+                 .replace(/(\d+(?:\.\d+)?)\s+s\b/g, '$1 seconds')
+                 .replace(/(\d+(?:\.\d+)?)\s+hr?s?\b/gi, '$1 hours');
+
+            // Math operators, ranges & fractions
             s = s.replace(/>=/g, ' greater than or equal to ').replace(/<=/g, ' less than or equal to ').replace(/!=/g, ' not equal to ');
             s = s.replace(/\s*\+\s*/g, ' plus ').replace(/=/g, ' equals ').replace(/%/g, ' percent ').replace(/—|--/g, ', ').replace(/[•·]/g, ', ');
-            // Convert standalone integers (0-9999) into clean English spoken words (e.g. 30 -> thirty)
-            s = s.replace(/\b(\d{1,4})\b/g, (m, digits) => intToEnglishWords(digits));
-            return s.replace(/\s+/g, ' ').trim();
+            s = s.replace(/\b(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\b/g, (_, a, b) => `${decimalToEnglishWords(a)} to ${decimalToEnglishWords(b)}`);
+            const commonFracs = { '1/2': 'one half', '1/3': 'one third', '2/3': 'two thirds', '1/4': 'one fourth', '3/4': 'three fourths', '1/8': 'one eighth' };
+            s = s.replace(/\b(\d{1,3})\/(\d{1,3})\b/g, (m, num, den) => commonFracs[`${num}/${den}`] || `${intToEnglishWords(num)} over ${intToEnglishWords(den)}`);
+            s = s.replace(/(^|[\s(])(-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|-?\d+\.\d+)\b/g, (_, pre, numStr) => `${pre}${decimalToEnglishWords(numStr)}`);
+            s = s.replace(/\b(\d{1,6})\b/g, (_, digits) => intToEnglishWords(digits));
+
+            return sanitizeSpokenResidual(s);
+        }
+
+        // 6-Gate Quality Double-Check for AI-Designed TTS Scripts (catches incomplete JSON, missing choices, truncated stems & raw syntax!)
+        function validateTtsScriptQuality(scriptObj, sourceStem, sourceChoicesMap) {
+            const issues = [];
+            if (!scriptObj || typeof scriptObj !== 'object') return { ok: false, issues: ['empty_object'] };
+            const stem = String(scriptObj.stem || '').trim();
+            const origCleanLen = localCleanForTTS(sourceStem || '').length;
+            if (!stem || stem.length < 6) issues.push('stem_empty');
+            else if (origCleanLen >= 25 && stem.length < Math.floor(origCleanLen * 0.42)) issues.push('stem_truncated');
+            else if (origCleanLen >= 15 && stem.length > Math.max(450, origCleanLen * 3.8)) issues.push('stem_bloated');
+
+            if (/^\s*(here is|sure,|certainly|```|the correct answer is)/i.test(stem)) issues.push('ai_meta_chatter');
+
+            const hasRawSyntax = (txt) => /\\(?:frac|sqrt|times|cdot|eta|tau|sigma|theta|alpha|beta|gamma|omega|Delta|left|right|text|mathrm)|\$\$|\$[A-Za-z0-9\\]|\[Choices\]|\*\*|`|\^\d|\^\{|_[A-Za-z0-9\{]/.test(String(txt || ''));
+            if (hasRawSyntax(stem)) issues.push('stem_raw_syntax');
+
+            const expectedKeys = Object.keys(sourceChoicesMap || {});
+            const cObj = (scriptObj.choices && typeof scriptObj.choices === 'object') ? scriptObj.choices : {};
+            const missingKeys = [];
+            expectedKeys.forEach(k => {
+                const val = String(cObj[k] || '').trim();
+                if (!val) {
+                    missingKeys.push(k);
+                } else {
+                    if (hasRawSyntax(val)) issues.push(`choice_${k}_raw_syntax`);
+                    const origChoiceLen = localCleanForTTS(sourceChoicesMap[k] || '').length;
+                    if (origChoiceLen >= 30 && val.length < Math.floor(origChoiceLen * 0.35)) {
+                        issues.push(`choice_${k}_truncated`);
+                    }
+                }
+            });
+            if (missingKeys.length > 0) issues.push(`missing_choices:${missingKeys.join(',')}`);
+
+            return { ok: issues.length === 0, issues };
         }
 
         function updateTtsButtonState(newState) {
@@ -5588,16 +5757,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             }
         };
 
-        // Step 1: Prepare & Cache Invisible Spoken TTS Script (Separate for 'orig' vs 'taglish'!)
-        async function prepareTtsScriptForCard(termId, mode) {
+        // Step 1: Prepare & Cache Verified Spoken TTS Script (Separate for 'orig' vs 'taglish' + Strict 6-Gate Double-Check & Auto-Retry!)
+        const inFlightTtsPrep = new Map();
+
+        async function prepareTtsScriptForCard(termId, mode, forceRegen = false) {
             const term = state.terms.find(t => t.id === termId) || (state.sessionData && state.sessionData.queue ? state.sessionData.queue.find(t => t.id === termId) : null);
             if (!term) return null;
 
             const cacheField = mode === 'taglish' ? 'ttsScriptTaglish' : 'ttsScriptOrig';
-            if (term[cacheField] && term[cacheField].stem) {
-                return term[cacheField];
-            }
-
             const { stem: origStem, parsedChoices } = parseQuestionAndChoices(term.question);
             const hasParsedChoices = Array.isArray(parsedChoices) && parsedChoices.length > 0;
 
@@ -5617,55 +5784,110 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
                 }
             }
 
-            // Build instant local fallback first
+            const hasAiAccess = Boolean(state.ttsUseAiPolish && (state.geminiApiKey || '').trim());
+
+            // Double-check existing cache! Auto-heal previously bugged/incomplete/syntax-leaking caches!
+            if (!forceRegen && term[cacheField] && term[cacheField].stem) {
+                const cached = term[cacheField];
+                const check = validateTtsScriptQuality(cached, sourceStem, sourceChoicesMap);
+                const needsAiUpgrade = hasAiAccess && cached.source === 'local';
+                if (check.ok && !needsAiUpgrade) {
+                    // Always pass through residual sanitizer defensively
+                    const safeChoices = {};
+                    Object.keys(cached.choices || {}).forEach(k => { safeChoices[k] = sanitizeSpokenResidual(cached.choices[k]); });
+                    return { ...cached, stem: sanitizeSpokenResidual(cached.stem), choices: safeChoices, verified: true };
+                }
+            }
+
+            // Deduplicate concurrent AI prep requests for the same card+mode (e.g. background prefetch + live card load!)
+            const flightKey = `${termId}_${mode}`;
+            if (!forceRegen && inFlightTtsPrep.has(flightKey)) {
+                return inFlightTtsPrep.get(flightKey);
+            }
+
             const buildLocalFallback = () => {
                 const cMap = {};
                 Object.keys(sourceChoicesMap).forEach(k => {
                     cMap[k] = localCleanForTTS(sourceChoicesMap[k]);
                 });
-                return { stem: localCleanForTTS(sourceStem), choices: cMap };
+                return { stem: localCleanForTTS(sourceStem), choices: cMap, source: 'local', verified: true, v: 2 };
             };
 
-            // Optional Step 1 AI TTS-Script Polish (uses fast 500-14.4K RPD text AI & caches permanently on the card!)
-            if (state.ttsUseAiPolish && (state.geminiApiKey || '').trim()) {
-                const choicesPromptLines = Object.keys(sourceChoicesMap)
-                    .map(k => `${k}: ${sourceChoicesMap[k]}`)
-                    .join('\n');
+            const prepPromise = (async () => {
+                if (hasAiAccess) {
+                    const expectedKeys = Object.keys(sourceChoicesMap);
+                    const choicesPromptLines = expectedKeys.map(k => `${k}: ${sourceChoicesMap[k]}`).join('\n');
 
-                const systemPrompt = `You convert flashcard text into an EXACT, clean spoken script for Text-to-Speech (TTS).
-Rules:
-1. Keep the EXACT language and meaning (${mode === 'taglish' ? 'natural conversational Taglish — keep Tagalog words natural and English technical words/numbers in clear English' : 'clear spoken English'}).
-2. Convert ALL raw syntax, LaTeX math, symbols, units, fractions, exponents, and numbers into natural spoken words (numbers in English words like "thirty", "zero point twenty-five", "twenty-five degrees Celsius", "Z equals the square root of R squared plus X squared").
-3. Remove ALL markdown (**bold**, backticks, dashes, brackets, slashes, underscores, question numbers like "12.").
-4. Use smooth commas and periods for natural breathing pauses. NEVER add explanations, opinions, or spoilers.
-Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "...", "C": "...", "D": "..."}}`;
+                    const systemPrompt = `You convert Mechanical Engineering board exam flashcards into an EXACT, complete spoken script for Text-to-Speech (TTS).
+STRICT RULES:
+1. Keep the EXACT wording, technical meaning, and language (${mode === 'taglish' ? 'natural conversational Taglish — Tagalog words natural, technical terms & numbers in clear English' : 'clear spoken English'}). NEVER summarize, shorten, or omit any part of the question or choices!
+2. Convert ALL numbers, decimals, scientific notation, fractions, units, formulas, Greek letters, and LaTeX into natural spoken English words:
+   - Decimals: "9.81 m/s^2" -> "nine point eight one meters per second squared", "0.25" -> "zero point two five"
+   - Units: "30 MPa" -> "thirty megapascals", "25°C" -> "twenty-five degrees Celsius", "kJ/kg·K" -> "kilojoules per kilogram Kelvin", "1500 rpm" -> "one thousand five hundred R P M", "psi" -> "P S I"
+   - Math: "$\\tau = Tr/J$" -> "tau equals T times r over J", "10^-3" -> "ten to the negative three"
+3. ZERO raw syntax allowed in output: NO $, NO backslashes \\, NO ^, NO _, NO **, NO backticks, NO brackets [ ], NO { }, NO leading question numbers like "12.".
+4. You MUST include EVERY choice key (${expectedKeys.join(', ') || 'none'}) completely and accurately. NEVER add spoilers, explanations, or extra commentary.
+Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k => `"${k}": "..."`).join(', ')}}}`;
 
-                const userQuery = `Question Stem:\n${sourceStem}${choicesPromptLines ? `\n\nChoices (keep exact keys A, B, C, D):\n${choicesPromptLines}` : ''}`;
+                    let lastIssues = [];
+                    for (let attempt = 1; attempt <= 2; attempt++) {
+                        const retryNote = attempt === 2 && lastIssues.length > 0
+                            ? `\n\nIMPORTANT FIX REQUIRED: Your previous output failed double-check validation (${lastIssues.join(', ')}). Fix ALL issues, include EVERY choice (${expectedKeys.join(', ')}) completely, convert EVERY unit & number to spoken words, and leave ZERO raw syntax!`
+                            : '';
+                        const userQuery = `Question Stem:\n${sourceStem}${choicesPromptLines ? `\n\nChoices (MUST return ALL keys ${expectedKeys.join(', ')}):\n${choicesPromptLines}` : ''}${retryNote}`;
 
-                try {
-                    const raw = await callGeminiAPI(systemPrompt, userQuery, true);
-                    if (raw) {
-                        const jsonMatch = raw.match(/\{[\s\S]*\}/);
-                        const parsed = JSON.parse(jsonMatch ? jsonMatch[0] : raw);
-                        if (parsed && parsed.stem) {
-                            const cleanedChoices = {};
-                            if (parsed.choices && typeof parsed.choices === 'object') {
-                                Object.keys(parsed.choices).forEach(k => {
-                                    const ck = String(k).trim().toUpperCase().replace(/[^A-D]/g, '');
-                                    if (ck && parsed.choices[k]) cleanedChoices[ck] = String(parsed.choices[k]).trim();
-                                });
+                        try {
+                            const raw = await callGeminiAPI(systemPrompt, userQuery, true);
+                            if (raw) {
+                                const jsonMatch = raw.match(/\{[\s\S]*\}/);
+                                const candidate = repairLatexInJsonString(jsonMatch ? jsonMatch[0] : raw);
+                                const parsed = JSON.parse(candidate);
+                                if (parsed && parsed.stem) {
+                                    const cleanedChoices = {};
+                                    if (parsed.choices && typeof parsed.choices === 'object') {
+                                        Object.keys(parsed.choices).forEach(k => {
+                                            const ck = String(k).trim().toUpperCase().replace(/[^A-D]/g, '');
+                                            if (ck && parsed.choices[k]) cleanedChoices[ck] = sanitizeSpokenResidual(String(parsed.choices[k]).trim());
+                                        });
+                                    }
+                                    const resultObj = {
+                                        stem: sanitizeSpokenResidual(String(parsed.stem).trim()),
+                                        choices: cleanedChoices,
+                                        source: 'ai',
+                                        verified: true,
+                                        v: 2
+                                    };
+                                    // Strict 6-gate double-check BEFORE accepting & caching!
+                                    const check = validateTtsScriptQuality(resultObj, sourceStem, sourceChoicesMap);
+                                    if (check.ok) {
+                                        updateTerm(termId, { [cacheField]: resultObj });
+                                        return resultObj;
+                                    }
+                                    lastIssues = check.issues;
+                                } else {
+                                    lastIssues = ['invalid_json_structure'];
+                                }
                             }
-                            const resultObj = { stem: String(parsed.stem).trim(), choices: cleanedChoices };
-                            updateTerm(termId, { [cacheField]: resultObj });
-                            return resultObj;
+                        } catch (e) {
+                            lastIssues = ['parse_or_network_error'];
                         }
                     }
-                } catch (e) {}
-            }
+                }
 
-            const localObj = buildLocalFallback();
-            updateTerm(termId, { [cacheField]: localObj });
-            return localObj;
+                // Fallback to upgraded engineering-grade local cleaner (NEVER overwrites an already-valid AI cache!)
+                const localObj = buildLocalFallback();
+                if (!term[cacheField] || term[cacheField].source !== 'ai') {
+                    updateTerm(termId, { [cacheField]: localObj });
+                }
+                return localObj;
+            })();
+
+            inFlightTtsPrep.set(flightKey, prepPromise);
+            try {
+                return await prepPromise;
+            } finally {
+                inFlightTtsPrep.delete(flightKey);
+            }
         }
 
         // Speak using Free Unlimited Phone/Browser SpeechSynthesis (chunked to prevent Android 15s cutoff!)
@@ -6080,6 +6302,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             cardsDoneCount: 0,
             cardsCorrectCount: 0,
             ttsRun: 0,
+            cardLoadRun: 0,
+            ttsSource: 'local', // 'preparing' | 'ai' | 'local'
             isSpeaking: false,
             lastSpokenBanner: '',
             lastTouchTs: 0,
@@ -6244,50 +6468,73 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
 
         function getCloseEyeCurrentCardSpokenData() {
             if (!state.sessionData || !state.sessionData.queue[state.currentCardIndex]) return null;
-            const card = state.sessionData.queue[state.currentCardIndex];
+            const qCard = state.sessionData.queue[state.currentCardIndex];
+            // Always pull freshest copy from state.terms so newly prepared AI TTS script is picked up immediately!
+            const card = state.terms.find(t => t.id === qCard.id) || qCard;
             const shuffledOpts = (state.currentShuffledChoices && state.currentShuffledChoices.cardId === card.id && state.currentShuffledChoices.options)
                 ? state.currentShuffledChoices.options
                 : buildShuffledChoicesForCard(card);
-            if (!shuffledOpts || shuffledOpts.length < 2) return { card, isMcq: false, stem: '', options: [] };
+            if (!shuffledOpts || shuffledOpts.length < 2) return { card, isMcq: false, stem: '', options: [], ttsSource: 'local' };
 
             const useTaglish = Boolean(closeEyeState.preferTaglish && card.taglishSimplified && card.taglishSimplified.stem);
+            const mode = useTaglish ? 'taglish' : 'orig';
             const cachedScript = useTaglish ? card.ttsScriptTaglish : card.ttsScriptOrig;
-            const { stem: origStem } = parseQuestionAndChoices(card.question);
-
-            let cleanStem = '';
-            if (cachedScript && cachedScript.stem) {
-                cleanStem = cachedScript.stem;
-            } else if (useTaglish) {
-                cleanStem = localCleanForTTS(card.taglishSimplified.stem);
-            } else {
-                cleanStem = localCleanForTTS(origStem);
-            }
-
+            const { stem: origStem, parsedChoices } = parseQuestionAndChoices(card.question);
             const tChoicesMap = (useTaglish && card.taglishSimplified.choices) ? card.taglishSimplified.choices : {};
+            const sourceStem = useTaglish ? card.taglishSimplified.stem : origStem;
+            const sourceChoicesMap = {};
+            (parsedChoices || []).forEach(c => {
+                sourceChoicesMap[c.origLetter] = (useTaglish && tChoicesMap[c.origLetter]) ? tChoicesMap[c.origLetter] : c.text;
+            });
+
+            // Double-check cached TTS script before reading so buggy/incomplete caches NEVER get read aloud!
+            const cacheValid = cachedScript && validateTtsScriptQuality(cachedScript, sourceStem, sourceChoicesMap).ok;
+            const cleanStem = cacheValid ? sanitizeSpokenResidual(cachedScript.stem) : localCleanForTTS(sourceStem);
+
             const options = shuffledOpts.map(opt => {
-                let cleanText = '';
-                if (cachedScript && cachedScript.choices && cachedScript.choices[opt.origLetter]) {
-                    cleanText = cachedScript.choices[opt.origLetter];
-                } else if (useTaglish && tChoicesMap[opt.origLetter]) {
-                    cleanText = localCleanForTTS(tChoicesMap[opt.origLetter]);
-                } else {
-                    cleanText = localCleanForTTS(opt.text);
-                }
+                const rawChoiceTxt = (useTaglish && tChoicesMap[opt.origLetter]) ? tChoicesMap[opt.origLetter] : opt.text;
+                const cleanText = (cacheValid && cachedScript.choices && cachedScript.choices[opt.origLetter])
+                    ? sanitizeSpokenResidual(cachedScript.choices[opt.origLetter])
+                    : localCleanForTTS(rawChoiceTxt);
                 return {
                     displayLetter: opt.displayLetter,
                     origLetter: opt.origLetter,
-                    rawText: useTaglish && tChoicesMap[opt.origLetter] ? tChoicesMap[opt.origLetter] : opt.text,
+                    rawText: rawChoiceTxt,
                     cleanText: cleanText || localCleanForTTS(opt.text),
                     isCorrect: Boolean(opt.isCorrect)
                 };
             });
 
-            return { card, isMcq: true, stem: cleanStem, rawStem: useTaglish ? card.taglishSimplified.stem : origStem, options };
+            return {
+                card,
+                mode,
+                isMcq: true,
+                stem: cleanStem,
+                rawStem: sourceStem,
+                options,
+                cacheValid,
+                ttsSource: (cacheValid && cachedScript.source === 'ai') ? 'ai' : 'local'
+            };
+        }
+
+        function prefetchCloseEyeUpcomingScripts(startIdx = null) {
+            if (!closeEyeState.active || !state.sessionData || !state.sessionData.queue) return;
+            if (!(state.ttsUseAiPolish && (state.geminiApiKey || '').trim())) return;
+            const baseIdx = startIdx !== null ? startIdx : state.currentCardIndex + 1;
+            const q = state.sessionData.queue;
+            for (let i = baseIdx; i < Math.min(q.length, baseIdx + 2); i++) {
+                const c = q[i];
+                if (!c || !c.id) continue;
+                const liveCard = state.terms.find(t => t.id === c.id) || c;
+                const mode = (closeEyeState.preferTaglish && liveCard.taglishSimplified && liveCard.taglishSimplified.stem) ? 'taglish' : 'orig';
+                prepareTtsScriptForCard(c.id, mode, false).catch(() => {});
+            }
         }
 
         function speakCloseEyeFullCard(prefix = '') {
             const data = getCloseEyeCurrentCardSpokenData();
             if (!data || !data.isMcq) return;
+            closeEyeState.ttsSource = data.ttsSource;
             const qNum = state.currentCardIndex + 1;
             const segs = [];
             if (prefix) segs.push(prefix);
@@ -6305,20 +6552,42 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             speakCloseEye([prefix, data.stem]);
         }
 
-        function loadAndSpeakCurrentCloseEyeCard() {
+        async function loadAndSpeakCurrentCloseEyeCard(forceRegenTts = false) {
             if (!state.sessionData || !state.sessionData.queue) return;
+            const myLoadRun = ++closeEyeState.cardLoadRun;
             // Auto-skip rare non-MCQ cards cleanly so blind review never gets stuck
             let skipped = 0;
             while (state.currentCardIndex < state.sessionData.queue.length) {
                 initCardSessionState();
-                const data = getCloseEyeCurrentCardSpokenData();
+                let data = getCloseEyeCurrentCardSpokenData();
                 if (data && data.isMcq) {
                     closeEyeState.phase = 'READING_CARD';
                     closeEyeState.selectedSlot = null;
                     closeEyeState.confirmStage = 0;
                     closeEyeState.lastResult = null;
+
+                    const hasAiKey = Boolean(state.ttsUseAiPolish && (state.geminiApiKey || '').trim());
+                    const needsAiPrep = hasAiKey && (forceRegenTts || !data.cacheValid || data.ttsSource !== 'ai');
+
+                    if (needsAiPrep) {
+                        closeEyeState.ttsSource = 'preparing';
+                        updateCloseEyeDOM();
+                        // Await validated AI-designed TTS script (capped at 4.5s so slow internet never freezes Close-Eye!)
+                        try {
+                            await Promise.race([
+                                prepareTtsScriptForCard(data.card.id, data.mode, forceRegenTts),
+                                new Promise(res => setTimeout(res, 4500))
+                            ]);
+                        } catch (e) {}
+                        if (!closeEyeState.active || myLoadRun !== closeEyeState.cardLoadRun) return;
+                        data = getCloseEyeCurrentCardSpokenData();
+                    }
+
+                    closeEyeState.ttsSource = data ? data.ttsSource : 'local';
                     updateCloseEyeDOM();
                     speakCloseEyeFullCard(skipped > 0 ? `Skipped non-choice card. Question ${state.currentCardIndex + 1}.` : '');
+                    // Silently pre-generate & double-check the next 2 cards in background so upcoming questions start in 0ms!
+                    prefetchCloseEyeUpcomingScripts(state.currentCardIndex + 1);
                     return;
                 }
                 state.currentCardIndex++;
@@ -6676,6 +6945,20 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             const rateBtn = document.getElementById('ce-rate-btn');
             if (rateBtn) rateBtn.textContent = `${Number(S.rate).toFixed(2).replace(/0$/, '')}x`;
 
+            const ttsBadge = document.getElementById('ce-tts-badge');
+            if (ttsBadge) {
+                if (S.ttsSource === 'preparing') {
+                    ttsBadge.className = 'px-2 py-1 rounded-lg bg-amber-950/70 text-amber-300 border border-amber-700/60 font-bold text-[10px] animate-pulse';
+                    ttsBadge.textContent = '⏳ AI TTS…';
+                } else if (S.ttsSource === 'ai') {
+                    ttsBadge.className = 'px-2 py-1 rounded-lg bg-emerald-950/70 text-emerald-300 border border-emerald-700/60 font-bold text-[10px]';
+                    ttsBadge.textContent = '✨ AI TTS ✓';
+                } else {
+                    ttsBadge.className = 'px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 font-bold text-[10px]';
+                    ttsBadge.textContent = '⚡ Clean TTS';
+                }
+            }
+
             const portraitWarn = document.getElementById('ce-portrait-warn');
             if (portraitWarn) {
                 const isPortrait = (window.innerHeight || 0) > (window.innerWidth || 0);
@@ -6788,7 +7071,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             closeEyeState.preferTaglish = !closeEyeState.preferTaglish;
             updateCloseEyeDOM();
             if (closeEyeState.phase === 'READING_CARD') {
-                speakCloseEyeFullCard(closeEyeState.preferTaglish ? 'Taglish mode.' : 'English mode.');
+                stopCloseEyeSpeech();
+                loadAndSpeakCurrentCloseEyeCard(false);
             }
         };
 
@@ -6813,6 +7097,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
         window.triggerCloseEyeRepeatAll = (e) => {
             if (e) e.stopPropagation();
             handleCloseEyeFullRepeat(false);
+        };
+
+        window.regenerateCloseEyeTts = (e) => {
+            if (e) e.stopPropagation();
+            if (!closeEyeState.active || closeEyeState.phase !== 'READING_CARD') return;
+            stopCloseEyeSpeech();
+            playCloseEyeTone('repeat');
+            loadAndSpeakCurrentCloseEyeCard(true);
         };
 
         window.enterCloseEyeMode = (event) => {
@@ -6890,6 +7182,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
                         <span id="ce-counter" class="font-mono font-bold text-slate-300 truncate"></span>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
+                        <button type="button" id="ce-tts-badge" onclick="window.regenerateCloseEyeTts(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 font-bold text-[10px]" title="Verified TTS script status — tap to re-generate AI TTS script for this card">⚡ Clean TTS</button>
                         <button type="button" id="ce-mode-btn" onclick="window.toggleCloseEyeTouchMode(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]"></button>
                         <button type="button" id="ce-lang-btn" onclick="window.toggleCloseEyeLanguage(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]"></button>
                         <button type="button" id="ce-rate-btn" onclick="window.cycleCloseEyeRate(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-cyan-300 border border-slate-700 font-mono font-bold text-[11px]"></button>
@@ -6957,6 +7250,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
 
             updateCloseEyeDOM();
             playCloseEyeTone('tap_choice');
+            // Silently pre-warm Card #1 & Card #2 AI TTS scripts while user places 4 fingers!
+            prefetchCloseEyeUpcomingScripts(state.currentCardIndex);
             speakCloseEye(['Close eye mode ready. Place all four fingers on the screen for A, B, C, and D.']);
         };
 
@@ -6969,6 +7264,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
 
         window.exitCloseEyeMode = (completedNaturally = false) => {
             if (!closeEyeState.active) return;
+            closeEyeState.cardLoadRun++;
             stopCloseEyeSpeech();
             if (closeEyeState.handOffPauseTimer) {
                 clearTimeout(closeEyeState.handOffPauseTimer);
