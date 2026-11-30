@@ -53,6 +53,18 @@
             -webkit-tap-highlight-color: transparent;
             touch-action: manipulation;
         }
+        /* Close-Eye Multi-Touch Shield: touch-action is NOT inherited in CSS, so apply to ALL descendants to block pinch-zoom touchcancel! */
+        #close-eye-overlay, #close-eye-overlay * {
+            touch-action: none !important;
+            -webkit-touch-callout: none !important;
+            -webkit-user-select: none !important;
+            user-select: none !important;
+            -webkit-tap-highlight-color: transparent !important;
+            overscroll-behavior: none !important;
+        }
+        #close-eye-pad * {
+            pointer-events: none !important;
+        }
         .tabular-nums { font-variant-numeric: tabular-nums; }
 
         /* Feature 2: Top 1 Impact Game-Style Feedback Animations */
@@ -6821,9 +6833,30 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         }
 
         function bindCloseEyePadEvents(padEl) {
+            // Reconcile activeTouches against the browser's live ground-truth e.touches list (zero ghost/lost touches!)
+            const syncActiveTouchesWithLive = (liveTouchList) => {
+                if (!liveTouchList) return;
+                const liveIds = new Set();
+                for (let i = 0; i < liveTouchList.length; i++) {
+                    const t = liveTouchList[i];
+                    liveIds.add(t.identifier);
+                    const existing = closeEyeState.activeTouches.get(t.identifier);
+                    if (existing) {
+                        existing.x = t.clientX;
+                        existing.y = t.clientY;
+                    } else {
+                        const slot = assignSlotForNewTouch(t.clientX, padEl);
+                        closeEyeState.activeTouches.set(t.identifier, { slot, x: t.clientX, y: t.clientY });
+                    }
+                }
+                for (const id of [...closeEyeState.activeTouches.keys()]) {
+                    if (!liveIds.has(id)) closeEyeState.activeTouches.delete(id);
+                }
+            };
+
             const onTouchStart = (e) => {
                 if (!closeEyeState.active) return;
-                e.preventDefault();
+                if (e.cancelable) e.preventDefault();
                 closeEyeState.lastTouchTs = Date.now();
                 ensureCloseEyeAudioCtx();
                 if (closeEyeState.handOffPauseTimer) {
@@ -6833,7 +6866,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
                 // Fallback 1-Finger Direct Zone Mode
                 if (closeEyeState.touchMode === '1finger') {
-                    if (e.touches.length >= 2) {
+                    if (e.touches && e.touches.length >= 2) {
                         handleCloseEyeTwoFingerTap();
                         return;
                     }
@@ -6846,11 +6879,16 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     return;
                 }
 
-                // Default 4-Finger Hold Blind Controller
+                // Default 4-Finger Hold Blind Controller: add new touches & reconcile with live e.touches!
                 for (let i = 0; i < e.changedTouches.length; i++) {
                     const t = e.changedTouches[i];
-                    const slot = assignSlotForNewTouch(t.clientX, padEl);
-                    closeEyeState.activeTouches.set(t.identifier, { slot, x: t.clientX, y: t.clientY });
+                    if (!closeEyeState.activeTouches.has(t.identifier)) {
+                        const slot = assignSlotForNewTouch(t.clientX, padEl);
+                        closeEyeState.activeTouches.set(t.identifier, { slot, x: t.clientX, y: t.clientY });
+                    }
+                }
+                if (e.touches && e.touches.length > 0) {
+                    syncActiveTouchesWithLive(e.touches);
                 }
 
                 if (closeEyeState.phase === 'CALIBRATING') {
@@ -6863,8 +6901,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         updateCloseEyeDOM();
                         speakCloseEye(['Four fingers locked. A, B, C, D. Lift and tap any finger to start.']);
                     } else {
+                        // Gentle audio tick only during 1/4..3/4 (skip vibrate here so Android touch driver stays rock-steady!)
                         playCloseEyeTone('finger_touch');
-                        safeHaptic(12);
                         updateCloseEyeDOM();
                     }
                     return;
@@ -6890,18 +6928,22 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
             const onTouchMove = (e) => {
                 if (!closeEyeState.active) return;
-                e.preventDefault();
+                if (e.cancelable) e.preventDefault();
                 if (closeEyeState.touchMode !== '4finger') return;
-                for (let i = 0; i < e.changedTouches.length; i++) {
-                    const t = e.changedTouches[i];
-                    const info = closeEyeState.activeTouches.get(t.identifier);
-                    if (info) { info.x = t.clientX; info.y = t.clientY; }
+                if (e.touches) {
+                    syncActiveTouchesWithLive(e.touches);
+                } else {
+                    for (let i = 0; i < e.changedTouches.length; i++) {
+                        const t = e.changedTouches[i];
+                        const info = closeEyeState.activeTouches.get(t.identifier);
+                        if (info) { info.x = t.clientX; info.y = t.clientY; }
+                    }
                 }
             };
 
-            const onTouchEndOrCancel = (e) => {
+            const onTouchEnd = (e) => {
                 if (!closeEyeState.active) return;
-                e.preventDefault();
+                if (e.cancelable) e.preventDefault();
                 if (closeEyeState.touchMode !== '4finger') return;
                 for (let i = 0; i < e.changedTouches.length; i++) {
                     const t = e.changedTouches[i];
@@ -6912,6 +6954,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             closeEyeState.gestureCycle = { active: true, startTs: Date.now(), peakLifted: new Set() };
                         }
                         closeEyeState.gestureCycle.peakLifted.add(info.slot);
+                    }
+                }
+                if (e.touches) {
+                    // Clean up any stale ids not in live e.touches
+                    const liveIds = new Set();
+                    for (let i = 0; i < e.touches.length; i++) liveIds.add(e.touches[i].identifier);
+                    for (const id of [...closeEyeState.activeTouches.keys()]) {
+                        if (!liveIds.has(id)) closeEyeState.activeTouches.delete(id);
                     }
                 }
                 // Politely silence TTS if user takes entire hand off screen for > 1.2s
@@ -6927,18 +6977,43 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 updateCloseEyeDOM();
             };
 
+            const onTouchCancel = (e) => {
+                if (!closeEyeState.active) return;
+                if (e.cancelable) e.preventDefault();
+                const cancelledCount = e.changedTouches ? e.changedTouches.length : 0;
+                const hadMulti = closeEyeState.activeTouches.size >= 2 || cancelledCount >= 2;
+                for (let i = 0; i < cancelledCount; i++) {
+                    closeEyeState.activeTouches.delete(e.changedTouches[i].identifier);
+                }
+                // Do NOT misfire a choice on OS touchcancel (e.g. Android 3-finger screenshot gesture); reset cycle safely!
+                closeEyeState.gestureCycle = { active: false, startTs: 0, peakLifted: new Set() };
+                updateCloseEyeDOM();
+                if (hadMulti && closeEyeState.touchMode === '4finger') {
+                    const statusEl = document.getElementById('ce-status-bar');
+                    if (statusEl) {
+                        statusEl.innerHTML = `<span class="text-amber-300 font-black">⚠️ Phone OS intercepted multi-touch!</span> <span class="text-slate-200">Turn off "3-Finger Screenshot" in Phone Settings, or tap 👆 1-Finger above.</span>`;
+                    }
+                }
+            };
+
+            const blockGesture = (e) => { if (e.cancelable) e.preventDefault(); };
+
             padEl.addEventListener('touchstart', onTouchStart, { passive: false });
             padEl.addEventListener('touchmove', onTouchMove, { passive: false });
-            padEl.addEventListener('touchend', onTouchEndOrCancel, { passive: false });
-            padEl.addEventListener('touchcancel', onTouchEndOrCancel, { passive: false });
+            padEl.addEventListener('touchend', onTouchEnd, { passive: false });
+            padEl.addEventListener('touchcancel', onTouchCancel, { passive: false });
+            padEl.addEventListener('gesturestart', blockGesture, { passive: false });
+            padEl.addEventListener('gesturechange', blockGesture, { passive: false });
+            padEl.addEventListener('gestureend', blockGesture, { passive: false });
+            padEl.addEventListener('contextmenu', blockGesture);
 
-            // Desktop mouse click support inside columns (for testing or PC use; guarded against mobile synthetic clicks!)
+            // Desktop mouse click support (computes column from clientX since child elements have pointer-events: none!)
             padEl.addEventListener('click', (e) => {
                 if (!closeEyeState.active) return;
                 if (Date.now() - (closeEyeState.lastTouchTs || 0) < 700) return;
-                const col = e.target.closest('[data-ce-slot]');
-                if (!col) return;
-                const slot = col.getAttribute('data-ce-slot');
+                const rect = padEl.getBoundingClientRect();
+                const idx = Math.max(0, Math.min(3, Math.floor(((e.clientX - rect.left) / Math.max(1, rect.width)) * 4)));
+                const slot = CLOSE_EYE_SLOTS[idx];
                 if (closeEyeState.phase === 'CALIBRATING') {
                     closeEyeState.phase = 'READY_TO_START';
                     playCloseEyeTone('locked');
@@ -7161,6 +7236,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
 
             clearInterval(timerInterval);
+            document.body.style.touchAction = 'none';
+            document.body.style.overscrollBehavior = 'none';
 
             // Reset Close-Eye engine state
             closeEyeState.active = true;
@@ -7323,6 +7400,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
             const overlay = document.getElementById('close-eye-overlay');
             if (overlay) overlay.remove();
+            document.body.style.touchAction = '';
+            document.body.style.overscrollBehavior = '';
 
             if (completedNaturally) {
                 window.endSession(true);
