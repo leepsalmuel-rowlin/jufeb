@@ -349,6 +349,9 @@
         // --- STATE ---
         let state = {
             isLoaded: false,
+            cloudSyncStatus: 'idle', // 'idle' | 'saving' | 'saved' | 'error'
+            cloudSyncError: '',
+            cloudChunkCount: 0,
             defaultTheme: 'light', // 'light' | 'dark' | 'system' (User's saved startup default)
             activeTheme: 'light',  // 'light' | 'dark' (Currently displayed theme)
             isOwnerUnlocked: false, // Secret Owner-Only Topnotcher Mode (5-tap logo + PIN; hidden from classmates!)
@@ -605,17 +608,200 @@
             }
         }
 
-        function cleanTermsForStorage(terms) {
+        function cleanTermsForStorage(terms, forCloud = false) {
             return (terms || []).map(t => {
-                const copy = { ...t };
-                delete copy.isGeneratingAI;
-                delete copy.isAppendingAI;
-                delete copy.isGeneratingTaglish;
-                delete copy.isGeneratingDerivation;
-                delete copy.isGeneratingSimplify;
-                delete copy.isSplittingStem;
+                const copy = {};
+                Object.keys(t || {}).forEach(k => {
+                    const val = t[k];
+                    if (val === undefined) return;
+                    if (k === 'isGeneratingAI' || k === 'isAppendingAI' || k === 'isGeneratingTaglish' || k === 'isGeneratingDerivation' || k === 'isGeneratingSimplify' || k === 'isSplittingStem') return;
+                    // Strip auto-regenerable TTS caches from cloud payload so vault stays compact (still kept in localStorage!)
+                    if (forCloud && (k === 'ttsScriptOrig' || k === 'ttsScriptTaglish')) return;
+                    copy[k] = val;
+                });
                 return copy;
             });
+        }
+
+        function sanitizeForFirestore(val) {
+            if (val === undefined) return null;
+            if (val === null || typeof val !== 'object') {
+                if (typeof val === 'number' && !Number.isFinite(val)) return 0;
+                return val;
+            }
+            if (Array.isArray(val)) {
+                return val.filter(v => v !== undefined).map(sanitizeForFirestore);
+            }
+            const out = {};
+            Object.keys(val).forEach(k => {
+                if (val[k] !== undefined) out[k] = sanitizeForFirestore(val[k]);
+            });
+            return out;
+        }
+
+        function chunkTermsByBytes(terms, maxBytesPerChunk = 340000) {
+            const chunks = [];
+            let cur = [];
+            let curBytes = 2; // []
+            for (let i = 0; i < terms.length; i++) {
+                const item = terms[i];
+                const itemBytes = JSON.stringify(item).length + 1;
+                if (cur.length > 0 && curBytes + itemBytes > maxBytesPerChunk) {
+                    chunks.push(cur);
+                    cur = [item];
+                    curBytes = 2 + itemBytes;
+                } else {
+                    cur.push(item);
+                    curBytes += itemBytes;
+                }
+            }
+            if (cur.length > 0) chunks.push(cur);
+            return chunks;
+        }
+
+        function mergeActivityLogSafely(localLog, cloudLog) {
+            const l = (localLog && typeof localLog === 'object') ? localLog : {};
+            const c = (cloudLog && typeof cloudLog === 'object') ? cloudLog : {};
+            const merged = {};
+            let localHadNewer = false;
+            const allDates = new Set([...Object.keys(l), ...Object.keys(c)]);
+            allDates.forEach(dk => {
+                const lHrs = (l[dk] && typeof l[dk] === 'object') ? l[dk] : {};
+                const cHrs = (c[dk] && typeof c[dk] === 'object') ? c[dk] : {};
+                const hrsOut = {};
+                const allHrs = new Set([...Object.keys(lHrs), ...Object.keys(cHrs)]);
+                allHrs.forEach(hk => {
+                    const lb = lHrs[hk] || {};
+                    const cb = cHrs[hk] || {};
+                    const lc = Number(lb.c) || 0, cc = Number(cb.c) || 0;
+                    const lw = Number(lb.w) || 0, cw = Number(cb.w) || 0;
+                    const ls = Number(lb.s) || 0, cs = Number(cb.s) || 0;
+                    if (lc > cc || lw > cw) localHadNewer = true;
+                    hrsOut[hk] = { c: Math.max(lc, cc), w: Math.max(lw, cw), s: Math.max(ls, cs) };
+                });
+                merged[dk] = hrsOut;
+            });
+            return { merged, localHadNewer };
+        }
+
+        function mergeHistorySafely(localHist, cloudHist) {
+            const l = (localHist && typeof localHist === 'object') ? localHist : {};
+            const c = (cloudHist && typeof cloudHist === 'object') ? cloudHist : {};
+            const merged = {
+                all: { ...(l.all || {}), ...(c.all || {}) },
+                folders: { ...(l.folders || {}), ...(c.folders || {}) }
+            };
+            // Prefer the richer record per dateKey if local had unsynced daily snapshots
+            Object.keys(l.all || {}).forEach(dk => {
+                const la = l.all[dk];
+                const ca = c.all && c.all[dk];
+                if (la && ca) {
+                    const lRev = (Number(la['1']) || 0) + (Number(la['2']) || 0) + (Number(la['3']) || 0) + (Number(la['4']) || 0) + (Number(la['5']) || 0) + (Number(la['6']) || 0);
+                    const cRev = (Number(ca['1']) || 0) + (Number(ca['2']) || 0) + (Number(ca['3']) || 0) + (Number(ca['4']) || 0) + (Number(ca['5']) || 0) + (Number(ca['6']) || 0);
+                    if (lRev > cRev) merged.all[dk] = la;
+                }
+            });
+            return merged;
+        }
+
+        function mergeTermsSafely(localTerms, cloudTerms, localHasUnsyncedChanges = false) {
+            const lArr = Array.isArray(localTerms) ? localTerms : [];
+            const cArr = Array.isArray(cloudTerms) ? cloudTerms : [];
+            if (cArr.length === 0 && lArr.length > 0) {
+                return { merged: lArr, localHadNewer: true };
+            }
+            const localById = new Map();
+            lArr.forEach(t => { if (t && t.id) localById.set(t.id, t); });
+
+            let localHadNewer = false;
+            const merged = [];
+            const seenIds = new Set();
+
+            cArr.forEach(ct => {
+                if (!ct || !ct.id) return;
+                seenIds.add(ct.id);
+                const lt = localById.get(ct.id);
+                if (!lt) {
+                    merged.push(ct);
+                    return;
+                }
+                const lRevTs = Math.max(Number(lt.lastReviewedDate) || 0, Number(lt.graduatedDate) || 0);
+                const cRevTs = Math.max(Number(ct.lastReviewedDate) || 0, Number(ct.graduatedDate) || 0);
+                const lAtt = (Number(lt.correct) || 0) + (Number(lt.incorrect) || 0);
+                const cAtt = (Number(ct.correct) || 0) + (Number(ct.incorrect) || 0);
+                const localProgressNewer = (lRevTs > cRevTs) || (lRevTs === cRevTs && lAtt > cAtt) || (!lt.isNew && ct.isNew);
+
+                if (localProgressNewer) {
+                    localHadNewer = true;
+                    // Preserve newer local review state + keep any richer notes/taglish from either side
+                    merged.push({
+                        ...ct,
+                        ...lt,
+                        explanation: lt.explanation || ct.explanation || '',
+                        taglishSimplified: lt.taglishSimplified || ct.taglishSimplified || null
+                    });
+                } else {
+                    // Keep cloud state, plus retain local TTS caches (since cloud strips regenerable TTS caches)
+                    const outCard = { ...ct };
+                    if (lt.ttsScriptOrig && !outCard.ttsScriptOrig) outCard.ttsScriptOrig = lt.ttsScriptOrig;
+                    if (lt.ttsScriptTaglish && !outCard.ttsScriptTaglish) outCard.ttsScriptTaglish = lt.ttsScriptTaglish;
+                    if (localHasUnsyncedChanges && lt.explanation && !outCard.explanation) {
+                        outCard.explanation = lt.explanation;
+                        localHadNewer = true;
+                    }
+                    if (localHasUnsyncedChanges && lt.taglishSimplified && !outCard.taglishSimplified) {
+                        outCard.taglishSimplified = lt.taglishSimplified;
+                        localHadNewer = true;
+                    }
+                    merged.push(outCard);
+                }
+            });
+
+            // If local device has unsynced edits (e.g., failed/offline upload or rapid refresh), preserve newly created local-only cards too!
+            if (localHasUnsyncedChanges) {
+                lArr.forEach(lt => {
+                    if (lt && lt.id && !seenIds.has(lt.id)) {
+                        seenIds.add(lt.id);
+                        merged.push(lt);
+                        localHadNewer = true;
+                    }
+                });
+            }
+
+            return { merged, localHadNewer };
+        }
+
+        function safeLocalStorageSet(key, valueStr) {
+            try {
+                localStorage.setItem(key, valueStr);
+                return true;
+            } catch (e) {
+                console.warn(`localStorage quota warning on ${key}:`, e);
+                return false;
+            }
+        }
+
+        function updateCloudSyncBadgeDOM() {
+            const btn = document.getElementById('nav-cloud-sync-pill');
+            if (!btn) return;
+            const st = state.cloudSyncStatus || 'idle';
+            if (st === 'saving') {
+                btn.className = 'px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold border flex items-center gap-1 transition-all bg-amber-50 text-amber-700 border-amber-200 animate-pulse';
+                btn.title = 'Saving your progress to cloud...';
+                btn.innerHTML = '<i class="ph-bold ph-cloud-arrow-up text-sm"></i><span class="hidden md:inline">Saving…</span>';
+            } else if (st === 'error') {
+                btn.className = 'px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold border flex items-center gap-1 transition-all bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100';
+                btn.title = `Cloud sync pending (${state.cloudSyncError || 'offline'}) — progress is SAFE locally! Tap to retry now.`;
+                btn.innerHTML = '<i class="ph-fill ph-cloud-warning text-sm"></i><span class="hidden md:inline">Retry Sync</span>';
+            } else if (st === 'saved') {
+                btn.className = 'px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold border flex items-center gap-1 transition-all bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100';
+                btn.title = `All progress safely synced to cloud${state.cloudChunkCount > 0 ? ` (${state.cloudChunkCount} shards)` : ''}. Tap to force sync.`;
+                btn.innerHTML = '<i class="ph-fill ph-cloud-check text-sm"></i><span class="hidden md:inline">Synced</span>';
+            } else {
+                btn.className = 'px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold border flex items-center gap-1 transition-all bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100';
+                btn.title = 'Tap to sync vault with cloud';
+                btn.innerHTML = '<i class="ph-bold ph-cloud text-sm"></i><span class="hidden md:inline">Cloud</span>';
+            }
         }
 
         function loadData() {
@@ -722,22 +908,28 @@
         }
 
         function saveData() {
-            const cleanedTerms = cleanTermsForStorage(state.terms);
-            localStorage.setItem('elementVaultFolders', JSON.stringify(state.folders));
-            localStorage.setItem('elementVaultTerms', JSON.stringify(cleanedTerms));
-            localStorage.setItem('elementVaultHistory', JSON.stringify(state.history));
+            const cleanedTerms = cleanTermsForStorage(state.terms, false);
+            safeLocalStorageSet('elementVaultFolders', JSON.stringify(state.folders));
+            // Resilient localStorage write: if 5MB quota is hit, auto-strip regenerable TTS caches & retry!
+            if (!safeLocalStorageSet('elementVaultTerms', JSON.stringify(cleanedTerms))) {
+                const compactTerms = cleanTermsForStorage(state.terms, true);
+                safeLocalStorageSet('elementVaultTerms', JSON.stringify(compactTerms));
+            }
+            safeLocalStorageSet('elementVaultHistory', JSON.stringify(state.history));
             if (state.activityLog) {
-                localStorage.setItem('elementVaultActivityLog', JSON.stringify(state.activityLog));
+                safeLocalStorageSet('elementVaultActivityLog', JSON.stringify(state.activityLog));
             }
             if (state.geminiApiKey !== undefined) {
-                localStorage.setItem('elementVaultGeminiKey', state.geminiApiKey || '');
+                safeLocalStorageSet('elementVaultGeminiKey', state.geminiApiKey || '');
             }
             if (state.geminiModel) {
-                localStorage.setItem('elementVaultGeminiModel', state.geminiModel);
+                safeLocalStorageSet('elementVaultGeminiModel', state.geminiModel);
             }
             if (state.playerProfile) {
-                localStorage.setItem('elementVaultPlayerProfile', JSON.stringify(state.playerProfile));
+                safeLocalStorageSet('elementVaultPlayerProfile', JSON.stringify(state.playerProfile));
             }
+            // Mark local vault dirty until cloud upload confirms success (prevents refresh from ever reverting!)
+            safeLocalStorageSet('elementVaultPendingSyncTs', String(Date.now()));
             saveLocalTelemetryOnly();
             
             if (window.saveToCloud) window.saveToCloud();
@@ -856,7 +1048,7 @@
             if (keys.length > 45) {
                 keys.slice(0, keys.length - 45).forEach(k => delete state.dailyTelemetry[k]);
             }
-            localStorage.setItem('elementVaultTopnotcherPrefs', JSON.stringify({
+            safeLocalStorageSet('elementVaultTopnotcherPrefs', JSON.stringify({
                 topnotcherScope: state.topnotcherScope,
                 topnotcherDisplayUnit: state.topnotcherDisplayUnit,
                 intakeRateMode: state.intakeRateMode,
@@ -869,8 +1061,8 @@
                 roadmapFreezeDaysBefore: state.roadmapFreezeDaysBefore,
                 roadmapNewRateOverride: state.roadmapNewRateOverride
             }));
-            localStorage.setItem('elementVaultDailyTelemetry', JSON.stringify(state.dailyTelemetry || {}));
-            localStorage.setItem('elementVaultOrderThrottle', JSON.stringify(state.orderThrottle || {}));
+            safeLocalStorageSet('elementVaultDailyTelemetry', JSON.stringify(state.dailyTelemetry || {}));
+            safeLocalStorageSet('elementVaultOrderThrottle', JSON.stringify(state.orderThrottle || {}));
             if (syncCloud && isCloudSynced && userId && window.saveToCloud) {
                 window.saveToCloud();
             }
@@ -942,6 +1134,7 @@
                         state.orderThrottle = { masteryScale: 1.0, leechScale: 1.0, sharpnessScale: 1.0, consecutiveAllClear: 0, missedStreak: { mastery: 0, leech: 0, sharpness: 0 }, lastEvaluatedDate: null };
                         localStorage.removeItem('elementVaultDailyTelemetry');
                         localStorage.removeItem('elementVaultOrderThrottle');
+                        localStorage.removeItem('elementVaultPendingSyncTs');
                         state.playerProfile = {
                             displayName: (user.displayName || (user.email ? user.email.split('@')[0] : 'Engineer')).trim(),
                             avatar: '⚙️',
@@ -999,30 +1192,91 @@
         };
 
         let cloudSaveTimer = null;
+        let cloudUploadInFlight = false;
+        let cloudUploadQueued = false;
+        let lastCloudErrorToastTs = 0;
 
         async function setupCloudSync(authUser = null) {
             if (!userId || !db || state.sessionConflict) return;
             const docRef = doc(db, 'artifacts', appId, 'users', userId, 'appData', 'vault');
-            let shouldPushMergedTelemetry = false;
+            let shouldPushMergedVault = false;
             try {
                 const snap = await getDoc(docRef);
                 if (snap.exists()) {
                     const data = snap.data();
-                    if (data.folders) state.folders = data.folders;
-                    if (data.terms) state.terms = data.terms;
-                    if (data.history) state.history = data.history;
-                    if (data.activityLog && typeof data.activityLog === 'object') {
-                        state.activityLog = data.activityLog;
-                        localStorage.setItem('elementVaultActivityLog', JSON.stringify(state.activityLog));
+                    const cloudUpdatedAt = Number(data.vaultUpdatedAt) || 0;
+                    const localDirtyTs = Number(localStorage.getItem('elementVaultPendingSyncTs')) || 0;
+                    const localHasUnsyncedChanges = localDirtyTs > 0 && localDirtyTs >= cloudUpdatedAt;
+
+                    // 1) Reassemble Sharded Terms (vault_chunk_0..N-1) OR Classic Single-Doc Terms
+                    let cloudTerms = [];
+                    let chunksLoadedOk = true;
+                    const chunkCount = Number(data.termsChunkCount) || 0;
+                    state.cloudChunkCount = chunkCount;
+                    if (chunkCount > 0) {
+                        try {
+                            const chunkSnaps = await Promise.all(
+                                Array.from({ length: chunkCount }, (_, i) =>
+                                    getDoc(doc(db, 'artifacts', appId, 'users', userId, 'appData', `vault_chunk_${i}`))
+                                )
+                            );
+                            chunkSnaps.forEach(cs => {
+                                if (cs.exists() && Array.isArray(cs.data().terms)) {
+                                    cloudTerms.push(...cs.data().terms);
+                                } else {
+                                    chunksLoadedOk = false;
+                                }
+                            });
+                        } catch (chunkErr) {
+                            console.error("Error loading vault chunks:", chunkErr);
+                            chunksLoadedOk = false;
+                        }
+                    } else if (Array.isArray(data.terms)) {
+                        cloudTerms = data.terms;
                     }
-                    // Smart-merge Daily Telemetry (Topnotcher Orders, Micro-Wins, Clean Blocks, Pace) across CP & PC without losing grind!
+
+                    // 2) Merge Folders safely (keep any unsynced local folders if local was dirty)
+                    if (Array.isArray(data.folders)) {
+                        if (localHasUnsyncedChanges && Array.isArray(state.folders) && state.folders.length > 0) {
+                            const cFolderIds = new Set(data.folders.map(f => f.id));
+                            const extraLocalFolders = state.folders.filter(f => f && f.id && !cFolderIds.has(f.id));
+                            state.folders = [...data.folders, ...extraLocalFolders];
+                            if (extraLocalFolders.length > 0) shouldPushMergedVault = true;
+                        } else {
+                            state.folders = data.folders;
+                        }
+                    }
+
+                    // 3) Smart-Merge Terms (NEVER wipe newer local reviewed cards on refresh!)
+                    if (chunksLoadedOk) {
+                        const { merged: mergedTerms, localHadNewer: localTermsNewer } = mergeTermsSafely(state.terms, cloudTerms, localHasUnsyncedChanges);
+                        state.terms = mergedTerms;
+                        if (localTermsNewer || localHasUnsyncedChanges) shouldPushMergedVault = true;
+                    } else {
+                        shouldPushMergedVault = true;
+                        showToast("⚠️ Partial cloud sync detected — kept your local cards safe!", "error");
+                    }
+
+                    // 4) Smart-Merge History & Activity Log (NEVER reset Today's reviewed count to 0!)
+                    if (data.history) {
+                        state.history = mergeHistorySafely(state.history, data.history);
+                    }
+                    if (data.activityLog && typeof data.activityLog === 'object') {
+                        const { merged: mergedAct, localHadNewer: localActNewer } = mergeActivityLogSafely(state.activityLog, data.activityLog);
+                        state.activityLog = mergedAct;
+                        if (localActNewer) shouldPushMergedVault = true;
+                        safeLocalStorageSet('elementVaultActivityLog', JSON.stringify(state.activityLog));
+                    } else if (state.activityLog && Object.keys(state.activityLog).length > 0) {
+                        shouldPushMergedVault = true;
+                    }
+
+                    // 5) Smart-Merge Daily Telemetry (Topnotcher Orders, Micro-Wins, Clean Blocks, Pace)
                     if (data.dailyTelemetry && typeof data.dailyTelemetry === 'object') {
                         const { merged, localHadNewerData } = mergeDailyTelemetryMaps(state.dailyTelemetry, data.dailyTelemetry);
                         state.dailyTelemetry = merged;
-                        if (localHadNewerData) shouldPushMergedTelemetry = true;
+                        if (localHadNewerData) shouldPushMergedVault = true;
                     } else if (state.dailyTelemetry && Object.keys(state.dailyTelemetry).length > 0) {
-                        // Cloud vault doesn't have dailyTelemetry yet -> upload this device's grind immediately!
-                        shouldPushMergedTelemetry = true;
+                        shouldPushMergedVault = true;
                     }
                     if (data.orderThrottle && typeof data.orderThrottle === 'object') {
                         const localDate = (state.orderThrottle && state.orderThrottle.lastEvaluatedDate) || '';
@@ -1034,7 +1288,7 @@
                                 missedStreak: { ...(state.orderThrottle?.missedStreak || {}), ...(data.orderThrottle.missedStreak || {}) }
                             };
                         } else {
-                            shouldPushMergedTelemetry = true;
+                            shouldPushMergedVault = true;
                         }
                     }
                     if (data.topnotcherPrefs && typeof data.topnotcherPrefs === 'object') {
@@ -1055,51 +1309,62 @@
                     }
                     if (data.playerProfile && typeof data.playerProfile === 'object') {
                         state.playerProfile = { ...state.playerProfile, ...data.playerProfile };
-                        localStorage.setItem('elementVaultPlayerProfile', JSON.stringify(state.playerProfile));
+                        safeLocalStorageSet('elementVaultPlayerProfile', JSON.stringify(state.playerProfile));
                     }
                     if (typeof data.isOwnerUnlocked === 'boolean') {
                         state.isOwnerUnlocked = data.isOwnerUnlocked;
-                        localStorage.setItem(`elementVaultOwner_${userId}`, data.isOwnerUnlocked ? 'true' : 'false');
+                        safeLocalStorageSet(`elementVaultOwner_${userId}`, data.isOwnerUnlocked ? 'true' : 'false');
                     }
                     if (data.defaultTheme && ['light', 'dark', 'system'].includes(data.defaultTheme)) {
                         state.defaultTheme = data.defaultTheme;
-                        localStorage.setItem('elementVaultDefaultTheme', data.defaultTheme);
+                        safeLocalStorageSet('elementVaultDefaultTheme', data.defaultTheme);
                         applyActiveTheme(resolveThemeFromPref(data.defaultTheme));
                     }
                     if (data.geminiApiKey) {
                         state.geminiApiKey = data.geminiApiKey;
-                        localStorage.setItem('elementVaultGeminiKey', state.geminiApiKey);
+                        safeLocalStorageSet('elementVaultGeminiKey', state.geminiApiKey);
                     }
                     if (data.geminiModel && data.geminiModel !== 'gemini-3-flash-preview') {
                         state.geminiModel = data.geminiModel;
-                        localStorage.setItem('elementVaultGeminiModel', state.geminiModel);
+                        safeLocalStorageSet('elementVaultGeminiModel', state.geminiModel);
                     } else {
                         state.geminiModel = 'auto';
-                        localStorage.setItem('elementVaultGeminiModel', 'auto');
+                        safeLocalStorageSet('elementVaultGeminiModel', 'auto');
                     }
                     
                     ensureValidActiveFolder();
-                    localStorage.setItem('elementVaultFolders', JSON.stringify(state.folders));
-                    localStorage.setItem('elementVaultTerms', JSON.stringify(cleanTermsForStorage(state.terms)));
-                    localStorage.setItem('elementVaultHistory', JSON.stringify(state.history));
+                    safeLocalStorageSet('elementVaultFolders', JSON.stringify(state.folders));
+                    if (!safeLocalStorageSet('elementVaultTerms', JSON.stringify(cleanTermsForStorage(state.terms, false)))) {
+                        safeLocalStorageSet('elementVaultTerms', JSON.stringify(cleanTermsForStorage(state.terms, true)));
+                    }
+                    safeLocalStorageSet('elementVaultHistory', JSON.stringify(state.history));
                     saveLocalTelemetryOnly(false);
+                    if (!shouldPushMergedVault) {
+                        localStorage.removeItem('elementVaultPendingSyncTs');
+                        state.cloudSyncStatus = 'saved';
+                        state.cloudSyncError = '';
+                    }
                 } else {
-                    // Brand-new classmate account: initialize clean starter vault so they can immediately join!
+                    // Brand-new account or first upload of local vault
                     if (authUser && (!state.playerProfile.displayName || state.playerProfile.displayName === 'Engineer')) {
                         state.playerProfile.displayName = (authUser.displayName || (authUser.email ? authUser.email.split('@')[0] : 'Engineer')).trim();
                     }
                     ensureValidActiveFolder();
+                    if (state.terms.length > 0) shouldPushMergedVault = true;
                 }
                 isCloudSynced = true;
             } catch (e) {
                 console.error("Error fetching from cloud:", e);
+                state.cloudSyncStatus = 'error';
+                state.cloudSyncError = (e && e.message) ? String(e.message).slice(0, 60) : 'network';
             } finally {
                 if (!state.isOwnerUnlocked && state.currentView === 'topnotcher') {
                     state.currentView = 'dashboard';
                 }
                 state.isLoaded = true; 
                 renderApp();
-                if (shouldPushMergedTelemetry && window.saveToCloud) {
+                updateCloudSyncBadgeDOM();
+                if (shouldPushMergedVault && window.saveToCloud) {
                     window.saveToCloud(true);
                 }
                 // Sync player to Global Class Leaderboard & load class standings cleanly in background
@@ -1111,28 +1376,57 @@
         window.saveToCloud = (immediate = false) => {
             if (!userId || !db || state.sessionConflict) return;
             clearTimeout(cloudSaveTimer);
+            state.cloudSyncStatus = 'saving';
+            updateCloudSyncBadgeDOM();
+
             const runUpload = async () => {
+                if (cloudUploadInFlight) {
+                    cloudUploadQueued = true;
+                    return;
+                }
+                cloudUploadInFlight = true;
+                cloudUploadQueued = false;
                 const docRef = doc(db, 'artifacts', appId, 'users', userId, 'appData', 'vault');
                 try {
-                    await setDoc(docRef, {
-                        folders: state.folders,
-                        terms: cleanTermsForStorage(state.terms),
-                        history: state.history,
+                    const nowTs = Date.now();
+                    const cloudTerms = sanitizeForFirestore(cleanTermsForStorage(state.terms, true));
+                    const chunks = chunkTermsByBytes(cloudTerms, 340000);
+                    const prevChunkCount = Number(state.cloudChunkCount) || 0;
+                    const useSharding = chunks.length > 1;
+
+                    // Atomic Sharded Save: write ALL chunks FIRST before updating vault metadata doc!
+                    if (useSharding) {
+                        await Promise.all(
+                            chunks.map((chunkArr, idx) =>
+                                setDoc(
+                                    doc(db, 'artifacts', appId, 'users', userId, 'appData', `vault_chunk_${idx}`),
+                                    { chunkIndex: idx, totalChunks: chunks.length, updatedAt: nowTs, terms: chunkArr }
+                                )
+                            )
+                        );
+                    }
+
+                    const vaultPayload = sanitizeForFirestore({
+                        folders: state.folders || [],
+                        terms: useSharding ? [] : cloudTerms,
+                        termsChunkCount: useSharding ? chunks.length : 0,
+                        vaultUpdatedAt: nowTs,
+                        history: state.history || {},
                         activityLog: state.activityLog || {},
                         dailyTelemetry: pruneDailyTelemetryForCloud(state.dailyTelemetry, 21),
                         orderThrottle: state.orderThrottle || {},
                         topnotcherPrefs: {
-                            topnotcherScope: state.topnotcherScope,
-                            topnotcherDisplayUnit: state.topnotcherDisplayUnit,
-                            intakeRateMode: state.intakeRateMode,
-                            customIntakeRate: state.customIntakeRate,
-                            hudStakesMode: state.hudStakesMode,
-                            queueMode: state.queueMode,
-                            weeklyTargets: state.weeklyTargets,
-                            weeklyWaveAvgGoal: state.weeklyWaveAvgGoal,
-                            weeklyNewCardsGoal: state.weeklyNewCardsGoal,
-                            roadmapFreezeDaysBefore: state.roadmapFreezeDaysBefore,
-                            roadmapNewRateOverride: state.roadmapNewRateOverride
+                            topnotcherScope: state.topnotcherScope || 'full',
+                            topnotcherDisplayUnit: state.topnotcherDisplayUnit || 'pct',
+                            intakeRateMode: state.intakeRateMode || 'auto',
+                            customIntakeRate: Number(state.customIntakeRate) || 0,
+                            hudStakesMode: state.hudStakesMode || 'stakes',
+                            queueMode: state.queueMode || 'smart',
+                            weeklyTargets: state.weeklyTargets || {},
+                            weeklyWaveAvgGoal: Number(state.weeklyWaveAvgGoal) || 200,
+                            weeklyNewCardsGoal: Number(state.weeklyNewCardsGoal) || 200,
+                            roadmapFreezeDaysBefore: Number(state.roadmapFreezeDaysBefore ?? 14),
+                            roadmapNewRateOverride: state.roadmapNewRateOverride ?? null
                         },
                         playerProfile: state.playerProfile || {},
                         isOwnerUnlocked: Boolean(state.isOwnerUnlocked),
@@ -1140,19 +1434,73 @@
                         geminiApiKey: state.geminiApiKey || '',
                         geminiModel: state.geminiModel || 'auto'
                     });
+
+                    await setDoc(docRef, vaultPayload);
+
+                    // Clean up any stale leftover chunk docs if deck shrank
+                    const newChunkCount = useSharding ? chunks.length : 0;
+                    if (prevChunkCount > newChunkCount) {
+                        for (let i = newChunkCount; i < prevChunkCount; i++) {
+                            deleteDoc(doc(db, 'artifacts', appId, 'users', userId, 'appData', `vault_chunk_${i}`)).catch(() => {});
+                        }
+                    }
+
+                    state.cloudChunkCount = newChunkCount;
+                    state.cloudSyncStatus = 'saved';
+                    state.cloudSyncError = '';
+                    localStorage.removeItem('elementVaultPendingSyncTs');
+                    updateCloudSyncBadgeDOM();
+
                     if (typeof publishLeaderboardStats === 'function') {
                         publishLeaderboardStats();
                     }
                 } catch (e) {
                     console.error("Error saving to cloud:", e);
+                    state.cloudSyncStatus = 'error';
+                    state.cloudSyncError = (e && (e.code || e.message)) ? String(e.code || e.message).slice(0, 65) : 'save_failed';
+                    safeLocalStorageSet('elementVaultPendingSyncTs', String(Date.now()));
+                    updateCloudSyncBadgeDOM();
+                    if (Date.now() - lastCloudErrorToastTs > 12000) {
+                        lastCloudErrorToastTs = Date.now();
+                        showToast("⚠️ Cloud sync delayed — progress mo SAFE locally at auto-re-retry!", "error");
+                    }
+                } finally {
+                    cloudUploadInFlight = false;
+                    if (cloudUploadQueued) {
+                        cloudUploadQueued = false;
+                        window.saveToCloud(true);
+                    }
                 }
             };
             if (immediate) {
                 runUpload();
             } else {
-                cloudSaveTimer = setTimeout(runUpload, 2500);
+                cloudSaveTimer = setTimeout(runUpload, 1000);
             }
         };
+
+        window.manualSyncVault = (event) => {
+            if (event) event.stopPropagation();
+            if (!userId || !db) {
+                showToast("Offline mode — progress saved locally on this device.");
+                return;
+            }
+            showToast("☁️ Syncing your vault to cloud...");
+            window.saveToCloud(true);
+        };
+
+        // Flush pending debounced cloud saves immediately when tab hides, phone locks, or page reloads!
+        function flushPendingCloudSaveOnExit() {
+            if (!userId || !db || state.sessionConflict) return;
+            const hasPending = Boolean(cloudSaveTimer) || Boolean(localStorage.getItem('elementVaultPendingSyncTs'));
+            if (hasPending && window.saveToCloud) {
+                window.saveToCloud(true);
+            }
+        }
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') flushPendingCloudSaveOnExit();
+        });
+        window.addEventListener('pagehide', flushPendingCloudSaveOnExit);
 
         const AVAILABLE_GEMINI_MODELS = [
             { id: 'auto', label: '⚡ Auto Best Quota (500 RPD Flash-Lite / 14.4K RPD Gemma 3)' },
@@ -6568,6 +6916,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             if (completedNaturally) {
                 window.endSession(true);
             } else if (state.sessionData) {
+                if (window.saveToCloud) window.saveToCloud(true);
                 if (state.currentCardIndex >= state.sessionData.queue.length) {
                     window.endSession(true);
                 } else {
@@ -7583,6 +7932,19 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
                         <button type="button" onclick="window.toggleTheme(event)" class="p-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 flex items-center gap-1 transition-colors" title="${state.activeTheme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'} (Default: ${state.defaultTheme})">
                             <i class="ph-fill ${state.activeTheme === 'dark' ? 'ph-sun text-amber-400' : 'ph-moon-stars text-indigo-500'} text-base"></i>
                         </button>
+                        ${userId ? (() => {
+                            const st = state.cloudSyncStatus || 'idle';
+                            const cls = st === 'saving'
+                                ? 'bg-amber-50 text-amber-700 border-amber-200 animate-pulse'
+                                : st === 'error'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                                    : st === 'saved'
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100';
+                            const icon = st === 'saving' ? 'ph-bold ph-cloud-arrow-up' : st === 'error' ? 'ph-fill ph-cloud-warning' : st === 'saved' ? 'ph-fill ph-cloud-check' : 'ph-bold ph-cloud';
+                            const lbl = st === 'saving' ? 'Saving…' : st === 'error' ? 'Retry Sync' : st === 'saved' ? 'Synced' : 'Cloud';
+                            return `<button id="nav-cloud-sync-pill" type="button" onclick="window.manualSyncVault(event)" class="px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold border flex items-center gap-1 transition-all ${cls}" title="Cloud sync status — tap to force save now"><i class="${icon} text-sm"></i><span class="hidden md:inline">${lbl}</span></button>`;
+                        })() : ''}
                         <button onclick="window.openProfileModal()" class="px-2.5 py-1.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-700 flex items-center gap-1.5 transition-colors" title="Edit Profile, Avatar & Default Theme">
                             <span class="text-base leading-none">${myAvatar}</span>
                             <span class="hidden xl:inline max-w-[90px] truncate">${escapeHTML(myName)}</span>
