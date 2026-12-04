@@ -452,6 +452,7 @@
             timePerCard: 10, 
             lookAheadDays: 2,
             intakeSize: 20,
+            reviewSize: 20, // 0 = All Due, or 10/20/30/40/50/100 per set
             activeFolderId: 'mdsp',
             studyFolderId: 'all',
             statsFolderId: 'all', 
@@ -883,6 +884,8 @@
                     if (typeof tp.weeklyNewCardsGoal === 'number' && tp.weeklyNewCardsGoal >= 0) state.weeklyNewCardsGoal = tp.weeklyNewCardsGoal;
                     if (typeof tp.roadmapFreezeDaysBefore === 'number') state.roadmapFreezeDaysBefore = tp.roadmapFreezeDaysBefore;
                     if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
+                    if (typeof tp.reviewSize === 'number' && tp.reviewSize >= 0) state.reviewSize = tp.reviewSize;
+                    if (typeof tp.intakeSize === 'number' && tp.intakeSize > 0) state.intakeSize = tp.intakeSize;
                 } catch (e) {}
             }
             const savedGoal10k = localStorage.getItem('elementVaultGoal10k');
@@ -1107,7 +1110,9 @@
                 weeklyWaveAvgGoal: state.weeklyWaveAvgGoal,
                 weeklyNewCardsGoal: state.weeklyNewCardsGoal,
                 roadmapFreezeDaysBefore: state.roadmapFreezeDaysBefore,
-                roadmapNewRateOverride: state.roadmapNewRateOverride
+                roadmapNewRateOverride: state.roadmapNewRateOverride,
+                reviewSize: Number(state.reviewSize ?? 20),
+                intakeSize: Number(state.intakeSize || 20)
             }));
             safeLocalStorageSet('elementVaultGoal10k', JSON.stringify({
                 config: state.goal10kConfig || DEFAULT_GOAL10K_CONFIG,
@@ -1382,6 +1387,8 @@
                         if (typeof tp.weeklyNewCardsGoal === 'number' && tp.weeklyNewCardsGoal >= 0) state.weeklyNewCardsGoal = tp.weeklyNewCardsGoal;
                         if (typeof tp.roadmapFreezeDaysBefore === 'number') state.roadmapFreezeDaysBefore = tp.roadmapFreezeDaysBefore;
                         if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
+                        if (typeof tp.reviewSize === 'number' && tp.reviewSize >= 0) state.reviewSize = tp.reviewSize;
+                        if (typeof tp.intakeSize === 'number' && tp.intakeSize > 0) state.intakeSize = tp.intakeSize;
                     }
                     if (data.goal10kPrefs && typeof data.goal10kPrefs === 'object') {
                         const gp = data.goal10kPrefs;
@@ -1521,7 +1528,9 @@
                             weeklyWaveAvgGoal: Number(state.weeklyWaveAvgGoal) || 200,
                             weeklyNewCardsGoal: Number(state.weeklyNewCardsGoal) || 200,
                             roadmapFreezeDaysBefore: Number(state.roadmapFreezeDaysBefore ?? 14),
-                            roadmapNewRateOverride: state.roadmapNewRateOverride ?? null
+                            roadmapNewRateOverride: state.roadmapNewRateOverride ?? null,
+                            reviewSize: Number(state.reviewSize ?? 20),
+                            intakeSize: Number(state.intakeSize || 20)
                         },
                         goal10kPrefs: {
                             config: state.goal10kConfig || DEFAULT_GOAL10K_CONFIG,
@@ -4554,6 +4563,9 @@
                         return weightA - weightB;
                     });
                     queue = dueCards;
+                }
+                if (Number(state.reviewSize) > 0) {
+                    queue = queue.slice(0, Number(state.reviewSize));
                 }
             } else if (type === 'review_ahead') {
                 let futureCards = activeStudyTerms.filter(t => !t.isNew && t.nextReviewDate > todayStart && t.nextReviewDate <= todayStart + (state.lookAheadDays * MS_PER_DAY));
@@ -7951,7 +7963,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 renderApp();
             }
         };
-        window.setIntakeSize = (val) => { state.intakeSize = Number(val); renderApp(); };
+        window.setIntakeSize = (val) => { state.intakeSize = Number(val) || 20; saveLocalTelemetryOnly(true); renderApp(); };
+        window.setReviewSize = (val) => { state.reviewSize = Math.max(0, Number(val) || 0); saveLocalTelemetryOnly(true); renderApp(); };
         window.setLookAheadDays = (val) => { state.lookAheadDays = Number(val); renderApp(); };
         window.toggleBulk = () => { state.showBulk = !state.showBulk; renderApp(); };
         
@@ -9711,6 +9724,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 return;
             }
             shuffleArray(l1l2Due);
+            if (Number(state.reviewSize) > 0) {
+                l1l2Due = l1l2Due.slice(0, Number(state.reviewSize));
+            }
             const startTopScore = computeTopnotcherIndex().score;
             sessionCardDurations = [];
             state.sessionLastImpact = null;
@@ -10044,9 +10060,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 <h3 class="font-extrabold text-slate-800">Fast-Track Review</h3>
                             </div>
                             <p class="text-xs text-slate-500 mb-4 h-8">Spaced repetition. Terms scheduled for today.</p>
-                            <div class="mb-4">
-                                <span class="text-4xl font-black font-mono ${dueTerms.length > 0 ? 'text-emerald-600' : 'text-slate-800'}">${dueTerms.length}</span>
-                                <span class="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Due Today</span>
+                            <div class="flex justify-between items-end mb-4">
+                                <div>
+                                    <span class="text-4xl font-black font-mono ${dueTerms.length > 0 ? 'text-emerald-600' : 'text-slate-800'}">${dueTerms.length}</span>
+                                    <span class="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Due Today</span>
+                                </div>
+                                <select onchange="window.setReviewSize(this.value)" class="bg-slate-50 border border-slate-200 text-xs font-bold text-slate-700 rounded-lg p-2 outline-none cursor-pointer hover:bg-slate-100" title="Review batch size per set (applies to Visual & Close-Eye Review)">
+                                    ${[10, 20, 30, 40, 50, 100, 0].map(n => `<option value="${n}" ${Number(state.reviewSize ?? 20) === n ? 'selected' : ''}>${n === 0 ? 'All Due' : `${n} / set`}</option>`).join('')}
+                                </select>
                             </div>
                             <div class="mb-3 flex bg-slate-100 p-1 rounded-xl text-[11px] font-bold">
                                 <button type="button" onclick="window.setQueueMode('smart')" class="flex-1 py-1.5 px-2 rounded-lg transition-all ${state.queueMode === 'smart' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="3 warm-up cards, then spaced hard cards">🎯 Smart Queue</button>
