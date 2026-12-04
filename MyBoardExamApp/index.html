@@ -346,6 +346,16 @@
         const OWNER_UNLOCK_PIN = '2027';
         const AVATAR_CHOICES = ['⚙️', '🔧', '🚀', '⚡', '🔥', '🧠', '🛠️', '🏆', '🦾', '📐', '💡', '🎯'];
 
+        const DEFAULT_GOAL10K_CONFIG = {
+            targetTotalCards: 10000,
+            targetDate: '2027-02-01',
+            phaseSwitchDate: '2026-12-15',
+            refresherPacePct: 40,
+            sundayRestMode: true,
+            dailyMaxCap: 350,
+            peakBoostPct: 25
+        };
+
         const generateId = () => {
             return Date.now().toString(36) + Math.random().toString(36).substr(2);
         };
@@ -408,6 +418,11 @@
             roadmapSelectedDate: null, // Selected YYYY-MM-DD on Actual vs Target Rating Roadmap graph
             roadmapNewRateOverride: null, // null = Weekly Goal, 'pace' = 14d Actual Pace, or custom number (0, 30, 50, 100, 200)
             roadmapFreezeDaysBefore: 14, // Days before Feb 17 when new additions pause for Hybrid L4 Lock-In surge (21 | 14 | 7 | 0)
+            goal10kConfig: { ...DEFAULT_GOAL10K_CONFIG },
+            goal10kDayMode: { dateKey: '', mode: 'normal' }, // 'peak' | 'normal' | 'lakad' (auto-resets daily at Asia/Manila midnight)
+            goal10kProtectedDates: [], // Asia/Manila YYYY-MM-DD dates where Lakad/Low protected study streak
+            showGoal10kSettings: false,
+            goal10kSelectedDate: null,
             showWeeklyTargetEditor: false,
             showYesterdayOrders: false,
             sessionLastImpact: null, // { delta, dodgedOrMissed, type, isRushed, label, cardId }
@@ -870,6 +885,23 @@
                     if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
                 } catch (e) {}
             }
+            const savedGoal10k = localStorage.getItem('elementVaultGoal10k');
+            if (savedGoal10k) {
+                try {
+                    const g = JSON.parse(savedGoal10k);
+                    if (g && typeof g === 'object') {
+                        if (g.config && typeof g.config === 'object') {
+                            state.goal10kConfig = { ...DEFAULT_GOAL10K_CONFIG, ...g.config };
+                        }
+                        if (g.dayMode && typeof g.dayMode === 'object') {
+                            state.goal10kDayMode = { dateKey: String(g.dayMode.dateKey || ''), mode: ['peak', 'normal', 'lakad'].includes(g.dayMode.mode) ? g.dayMode.mode : 'normal' };
+                        }
+                        if (Array.isArray(g.protectedDates)) {
+                            state.goal10kProtectedDates = Array.from(new Set(g.protectedDates.filter(d => typeof d === 'string'))).sort().slice(-90);
+                        }
+                    }
+                } catch (e) {}
+            }
             if (savedDailyTel) {
                 try { state.dailyTelemetry = JSON.parse(savedDailyTel) || {}; } catch (e) { state.dailyTelemetry = {}; }
             }
@@ -1076,6 +1108,11 @@
                 weeklyNewCardsGoal: state.weeklyNewCardsGoal,
                 roadmapFreezeDaysBefore: state.roadmapFreezeDaysBefore,
                 roadmapNewRateOverride: state.roadmapNewRateOverride
+            }));
+            safeLocalStorageSet('elementVaultGoal10k', JSON.stringify({
+                config: state.goal10kConfig || DEFAULT_GOAL10K_CONFIG,
+                dayMode: state.goal10kDayMode || { dateKey: '', mode: 'normal' },
+                protectedDates: (state.goal10kProtectedDates || []).slice(-90)
             }));
             safeLocalStorageSet('elementVaultDailyTelemetry', JSON.stringify(state.dailyTelemetry || {}));
             safeLocalStorageSet('elementVaultOrderThrottle', JSON.stringify(state.orderThrottle || {}));
@@ -1346,6 +1383,33 @@
                         if (typeof tp.roadmapFreezeDaysBefore === 'number') state.roadmapFreezeDaysBefore = tp.roadmapFreezeDaysBefore;
                         if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
                     }
+                    if (data.goal10kPrefs && typeof data.goal10kPrefs === 'object') {
+                        const gp = data.goal10kPrefs;
+                        if (gp.config && typeof gp.config === 'object') {
+                            state.goal10kConfig = { ...DEFAULT_GOAL10K_CONFIG, ...gp.config };
+                        }
+                        if (gp.dayMode && typeof gp.dayMode === 'object') {
+                            const localDk = (state.goal10kDayMode && state.goal10kDayMode.dateKey) || '';
+                            const cloudDk = String(gp.dayMode.dateKey || '');
+                            if (cloudDk >= localDk) {
+                                state.goal10kDayMode = {
+                                    dateKey: cloudDk,
+                                    mode: ['peak', 'normal', 'lakad'].includes(gp.dayMode.mode) ? gp.dayMode.mode : 'normal'
+                                };
+                            }
+                        }
+                        if (Array.isArray(gp.protectedDates)) {
+                            state.goal10kProtectedDates = Array.from(new Set([
+                                ...(state.goal10kProtectedDates || []),
+                                ...gp.protectedDates.filter(d => typeof d === 'string')
+                            ])).sort().slice(-90);
+                        }
+                        safeLocalStorageSet('elementVaultGoal10k', JSON.stringify({
+                            config: state.goal10kConfig,
+                            dayMode: state.goal10kDayMode,
+                            protectedDates: state.goal10kProtectedDates
+                        }));
+                    }
                     if (data.playerProfile && typeof data.playerProfile === 'object') {
                         state.playerProfile = { ...state.playerProfile, ...data.playerProfile };
                         safeLocalStorageSet('elementVaultPlayerProfile', JSON.stringify(state.playerProfile));
@@ -1458,6 +1522,11 @@
                             weeklyNewCardsGoal: Number(state.weeklyNewCardsGoal) || 200,
                             roadmapFreezeDaysBefore: Number(state.roadmapFreezeDaysBefore ?? 14),
                             roadmapNewRateOverride: state.roadmapNewRateOverride ?? null
+                        },
+                        goal10kPrefs: {
+                            config: state.goal10kConfig || DEFAULT_GOAL10K_CONFIG,
+                            dayMode: state.goal10kDayMode || { dateKey: '', mode: 'normal' },
+                            protectedDates: (state.goal10kProtectedDates || []).slice(-90)
                         },
                         playerProfile: state.playerProfile || {},
                         isOwnerUnlocked: Boolean(state.isOwnerUnlocked),
@@ -3728,12 +3797,19 @@
             let streak = 0;
             const mid = new Date();
             mid.setHours(0, 0, 0, 0);
+            const protectedSet = new Set(Array.isArray(state.goal10kProtectedDates) ? state.goal10kProtectedDates : []);
             const hasToday = activeDateSet.has(todayKey);
             for (let back = hasToday ? 0 : 1; back < 365; back++) {
                 const dt = new Date(mid.getTime() - back * MS_PER_DAY);
                 const dk = dt.toLocaleDateString('en-CA');
-                if (activeDateSet.has(dk)) streak++;
-                else break;
+                if (activeDateSet.has(dk)) {
+                    streak++;
+                } else if (protectedSet.has(dk)) {
+                    // Lakad / Low protected day preserves streak cleanly without breaking it!
+                    continue;
+                } else {
+                    break;
+                }
             }
 
             const league = getPlayerLeague(masteryScore);
@@ -4592,7 +4668,7 @@
         window.handleAnswer = (answerType, opts = {}) => {
             window.stopTTS(true);
             const rawSec = currentCardStartTs > 0 ? (Date.now() - currentCardStartTs) / 1000 : 10;
-            const clampedSec = Math.min(45, Math.max(1.5, rawSec));
+            const clampedSec = Math.min((opts && opts.fromCloseEye) ? 60 : 45, Math.max(1.5, rawSec));
             if (currentCardStartTs > 0) {
                 sessionCardDurations.push(clampedSec);
                 if (sessionCardDurations.length > 8) sessionCardDurations.shift();
@@ -8759,6 +8835,901 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             );
         }
 
+        // =========================================================================
+        // DYNAMIC 10K GOAL TRACKER ENGINE (ASIA/MANILA • WAVE • TWO-PHASE • GRAPH)
+        // =========================================================================
+        function getManilaDateKey(ms = Date.now()) {
+            try {
+                const parts = new Intl.DateTimeFormat('en-CA', {
+                    timeZone: 'Asia/Manila',
+                    year: 'numeric',
+                    month: '2-digit',
+                    day: '2-digit'
+                }).formatToParts(new Date(ms));
+                const y = parts.find(p => p.type === 'year')?.value;
+                const m = parts.find(p => p.type === 'month')?.value;
+                const d = parts.find(p => p.type === 'day')?.value;
+                if (y && m && d) return `${y}-${m}-${d}`;
+            } catch (e) {}
+            // Exact UTC+8 fallback (Philippine Standard Time has no DST)
+            return new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
+        }
+
+        function parseDateKeyUTC(dk) {
+            const parts = String(dk || '').split('-').map(Number);
+            if (parts.length !== 3 || parts.some(isNaN)) return Date.UTC(2027, 1, 1);
+            return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+        }
+
+        function addDaysToDateKey(dk, deltaDays) {
+            return new Date(parseDateKeyUTC(dk) + (deltaDays * MS_PER_DAY)).toISOString().slice(0, 10);
+        }
+
+        function diffDateKeys(fromKey, toKey) {
+            return Math.round((parseDateKeyUTC(toKey) - parseDateKeyUTC(fromKey)) / MS_PER_DAY);
+        }
+
+        function getDowFromDateKey(dk) {
+            return new Date(parseDateKeyUTC(dk)).getUTCDay(); // 0=Sun..6=Sat
+        }
+
+        function formatDateKeyShort(dk) {
+            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            const parts = String(dk || '').split('-').map(Number);
+            if (parts.length !== 3 || parts.some(isNaN)) return String(dk || '');
+            return `${months[Math.max(0, Math.min(11, parts[1] - 1))]} ${parts[2]}`;
+        }
+
+        function formatGoal10kDuration(totalSeconds) {
+            const sec = Math.max(0, Math.round(totalSeconds));
+            if (sec < 60) return '< 1m';
+            const mins = Math.round(sec / 60);
+            if (mins < 60) return `~${mins}m`;
+            const h = Math.floor(mins / 60);
+            const m = mins % 60;
+            return m > 0 ? `~${h}h ${m}m` : `~${h}h`;
+        }
+
+        function getEffectiveGoal10kDayMode(todayKey = getManilaDateKey()) {
+            const dm = state.goal10kDayMode;
+            if (dm && dm.dateKey === todayKey && ['peak', 'normal', 'lakad'].includes(dm.mode)) {
+                return dm.mode;
+            }
+            return 'normal';
+        }
+
+        function computeGoal10kDowWeights(sundayRestMode, excludeDateKey = '') {
+            // Pulls directly from existing Day-of-Week Heatmap data (completed past days, incl. Close-Eye!)
+            // Excluding today keeps today's goalpost 100% stable mid-session until the day finishes.
+            const mergedDayTotals = {};
+            const liveLog = (state.activityLog && typeof state.activityLog === 'object') ? state.activityLog : {};
+            const liveDates = new Set();
+
+            Object.keys(liveLog).forEach(dk => {
+                if (excludeDateKey && dk >= excludeDateKey) return;
+                const hrs = liveLog[dk];
+                if (!hrs || typeof hrs !== 'object') return;
+                let sum = 0;
+                Object.keys(hrs).forEach(h => { sum += (Number(hrs[h]?.c) || 0) + (Number(hrs[h]?.w) || 0); });
+                if (sum > 0) {
+                    mergedDayTotals[dk] = sum;
+                    liveDates.add(dk);
+                }
+            });
+
+            // Historical fallback from existing cards' lastReviewedDate / graduatedDate for dates without live activityLog
+            (state.terms || []).forEach(t => {
+                if (t.isErroneous) return;
+                const ts = Number(t.lastReviewedDate) || Number(t.graduatedDate) || 0;
+                if (ts > 0) {
+                    const dk = getManilaDateKey(ts);
+                    if (excludeDateKey && dk >= excludeDateKey) return;
+                    if (!liveDates.has(dk)) {
+                        mergedDayTotals[dk] = (mergedDayTotals[dk] || 0) + 1;
+                    }
+                }
+            });
+
+            const dowSums = [0, 0, 0, 0, 0, 0, 0];
+            const dowCounts = [0, 0, 0, 0, 0, 0, 0];
+            Object.keys(mergedDayTotals).forEach(dk => {
+                const val = mergedDayTotals[dk];
+                if (val > 0) {
+                    const dow = getDowFromDateKey(dk);
+                    if (dow >= 0 && dow <= 6) {
+                        dowSums[dow] += val;
+                        dowCounts[dow] += 1;
+                    }
+                }
+            });
+
+            const rawAvg = [0, 1, 2, 3, 4, 5, 6].map(d => dowCounts[d] > 0 ? (dowSums[d] / dowCounts[d]) : 0);
+            const activeDows = sundayRestMode ? [1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5, 6];
+            const PRIOR_WEIGHTS = [0.78, 1.12, 1.12, 1.10, 1.08, 0.88, 0.78]; // Sun..Sat gentle fallback prior
+
+            const activeAvgs = activeDows.map(d => rawAvg[d]).filter(v => v > 0);
+            const overallAvg = activeAvgs.length > 0
+                ? activeAvgs.reduce((a, b) => a + b, 0) / activeAvgs.length
+                : 0;
+
+            const weights = [0, 0, 0, 0, 0, 0, 0];
+            activeDows.forEach(d => {
+                if (overallAvg > 0 && dowCounts[d] > 0) {
+                    const empRatio = rawAvg[d] / overallAvg;
+                    const alpha = Math.min(1, dowCounts[d] / 2); // Smooth blend: 50% at 1wk, 100% pure heatmap at 2+ weeks!
+                    const blended = (alpha * empRatio) + ((1 - alpha) * PRIOR_WEIGHTS[d]);
+                    weights[d] = Math.max(0.55, Math.min(1.45, blended));
+                } else {
+                    weights[d] = PRIOR_WEIGHTS[d];
+                }
+            });
+            if (sundayRestMode) weights[0] = 0;
+
+            // Normalize active weekdays so mean weight === 1.00
+            const meanActive = activeDows.reduce((s, d) => s + weights[d], 0) / Math.max(1, activeDows.length);
+            if (meanActive > 0) {
+                activeDows.forEach(d => { weights[d] = weights[d] / meanActive; });
+            }
+
+            const sortedActive = [...activeDows].sort((a, b) => weights[b] - weights[a]);
+            const dowNamesShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+            const heatmapDaysUsed = Object.keys(mergedDayTotals).length;
+
+            return {
+                weights,
+                rawAvg,
+                dowCounts,
+                heatmapDaysUsed,
+                strongDaysLabel: sortedActive.slice(0, 2).map(d => dowNamesShort[d]).join('/'),
+                lightDaysLabel: sortedActive.slice(-2).map(d => dowNamesShort[d]).join('/')
+            };
+        }
+
+        function allocateGoal10kAcrossDays(dayKeys, weightsMap, totalCardsToDistribute, maxCap) {
+            const targetsMap = {};
+            dayKeys.forEach(dk => { targetsMap[dk] = 0; });
+            const totalTarget = Math.max(0, Math.round(totalCardsToDistribute));
+            const cap = Math.max(1, Math.round(maxCap || 350));
+            if (totalTarget === 0 || dayKeys.length === 0) {
+                return { targetsMap, overflowCards: 0, totalAllocated: 0 };
+            }
+
+            // Water-filling continuous allocation respecting safe daily burnout cap
+            let unlocked = dayKeys.filter(dk => (weightsMap[dk] || 0) > 0);
+            let remaining = totalTarget;
+            const lockedVals = {};
+
+            while (unlocked.length > 0 && remaining > 0) {
+                const sumW = unlocked.reduce((s, dk) => s + (weightsMap[dk] || 0), 0);
+                if (sumW <= 0) break;
+                let anyCapped = false;
+                const nextUnlocked = [];
+                unlocked.forEach(dk => {
+                    const share = remaining * ((weightsMap[dk] || 0) / sumW);
+                    if (share >= cap) {
+                        lockedVals[dk] = cap;
+                        remaining -= cap;
+                        anyCapped = true;
+                    } else {
+                        nextUnlocked.push(dk);
+                    }
+                });
+                if (!anyCapped) {
+                    // Distribute remaining across unlocked days using Largest Remainder rounding (zero rounding drift!)
+                    const exactShares = unlocked.map(dk => {
+                        const raw = remaining * ((weightsMap[dk] || 0) / sumW);
+                        const fl = Math.min(cap, Math.floor(raw));
+                        return { dk, fl, frac: raw - fl };
+                    });
+                    let assignedSum = exactShares.reduce((s, x) => s + x.fl, 0);
+                    let leftover = Math.max(0, Math.round(remaining) - assignedSum);
+                    exactShares.sort((a, b) => b.frac - a.frac);
+                    for (let i = 0; i < exactShares.length && leftover > 0; i++) {
+                        if (exactShares[i].fl < cap) {
+                            exactShares[i].fl += 1;
+                            leftover--;
+                        }
+                    }
+                    exactShares.forEach(x => { lockedVals[x.dk] = x.fl; });
+                    remaining = leftover;
+                    break;
+                }
+                unlocked = nextUnlocked;
+            }
+
+            let totalAllocated = 0;
+            dayKeys.forEach(dk => {
+                const v = Math.max(0, Math.round(lockedVals[dk] || 0));
+                targetsMap[dk] = v;
+                totalAllocated += v;
+            });
+
+            return {
+                targetsMap,
+                overflowCards: Math.max(0, totalTarget - totalAllocated),
+                totalAllocated
+            };
+        }
+
+        function computeGoal10kOverallSpeedSec() {
+            // Overall speed across ALL answering methods (visual + Close-Eye audio review & intake!)
+            const liveLog = (state.activityLog && typeof state.activityLog === 'object') ? state.activityLog : {};
+            let totalCards = 0;
+            let totalSec = 0;
+            Object.keys(liveLog).forEach(dk => {
+                const hrs = liveLog[dk];
+                if (!hrs || typeof hrs !== 'object') return;
+                Object.keys(hrs).forEach(h => {
+                    const b = hrs[h];
+                    if (!b) return;
+                    const cnt = (Number(b.c) || 0) + (Number(b.w) || 0);
+                    const sec = Number(b.s) || 0;
+                    if (cnt > 0 && sec > 0) {
+                        totalCards += cnt;
+                        totalSec += sec;
+                    }
+                });
+            });
+            if (totalCards >= 5 && totalSec > 0) {
+                return {
+                    secPerCard: Math.min(60, Math.max(3, totalSec / totalCards)),
+                    sampleCards: totalCards,
+                    source: 'live'
+                };
+            }
+            const fallback = Math.min(25, Math.max(8, Number(state.timePerCard) || 12));
+            return { secPerCard: fallback, sampleCards: totalCards, source: 'default' };
+        }
+
+        function computeDynamic10kGoalPlan(nowMs = Date.now()) {
+            const cfg = { ...DEFAULT_GOAL10K_CONFIG, ...(state.goal10kConfig || {}) };
+            const targetTotal = Math.max(100, Math.round(Number(cfg.targetTotalCards) || 10000));
+            const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(String(cfg.targetDate || '')) ? cfg.targetDate : '2027-02-01';
+            const phaseSwitchDate = /^\d{4}-\d{2}-\d{2}$/.test(String(cfg.phaseSwitchDate || '')) ? cfg.phaseSwitchDate : '2026-12-15';
+            const refresherPacePct = Math.min(100, Math.max(10, Math.round(Number(cfg.refresherPacePct) || 40)));
+            const refresherMult = refresherPacePct / 100;
+            const sundayRestMode = Boolean(cfg.sundayRestMode);
+            const dailyMaxCap = Math.min(1000, Math.max(50, Math.round(Number(cfg.dailyMaxCap) || 350)));
+            const peakBoostPct = Math.min(80, Math.max(10, Math.round(Number(cfg.peakBoostPct) || 25)));
+
+            const todayKey = getManilaDateKey(nowMs);
+            const todayDow = getDowFromDateKey(todayKey);
+            const effectiveDayMode = getEffectiveGoal10kDayMode(todayKey);
+            const isRefresherPhaseToday = todayKey <= phaseSwitchDate;
+
+            // 1) Count ALL unique completed base cards by Manila date (visual + Close-Eye audio!)
+            const uniqueDoneByDate = {};
+            let totalUniqueDone = 0;
+            let earliestGradKey = null;
+
+            (state.terms || []).forEach(t => {
+                if (t.isErroneous || t.isNew) return;
+                const ts = (Number(t.graduatedDate) > 0)
+                    ? Number(t.graduatedDate)
+                    : (Number(t.lastReviewedDate) > 0 ? Number(t.lastReviewedDate) : nowMs);
+                const dk = getManilaDateKey(ts);
+                uniqueDoneByDate[dk] = (uniqueDoneByDate[dk] || 0) + 1;
+                totalUniqueDone++;
+                if (!earliestGradKey || dk < earliestGradKey) earliestGradKey = dk;
+            });
+
+            const doneTodayNew = uniqueDoneByDate[todayKey] || 0;
+            const doneBeforeToday = Math.max(0, totalUniqueDone - doneTodayNew);
+
+            // 2) Day-of-Week Wave Weights from existing Heatmap data (completed historical days -> zero mid-session goalpost drift!)
+            const dowInfo = computeGoal10kDowWeights(sundayRestMode, todayKey);
+            const dowWeights = dowInfo.weights;
+            const getDayWeight = (dk) => {
+                const dow = getDowFromDateKey(dk);
+                if (sundayRestMode && dow === 0) return 0;
+                const phaseMult = (dk <= phaseSwitchDate) ? refresherMult : 1.0;
+                return (dowWeights[dow] || 1.0) * phaseMult;
+            };
+
+            // 3) Remaining calendar days from todayKey..targetDate (inclusive, 0 buffer days!)
+            const daysUntilTargetInclusive = Math.max(0, diffDateKeys(todayKey, targetDate) + 1);
+            const remainingDayKeys = [];
+            for (let i = 0; i < daysUntilTargetInclusive; i++) {
+                remainingDayKeys.push(addDaysToDateKey(todayKey, i));
+            }
+            const remWeightsMap = {};
+            remainingDayKeys.forEach(dk => { remWeightsMap[dk] = getDayWeight(dk); });
+
+            // Base dynamic target for Today computed from start-of-today remaining (so target never shrinks mid-session!)
+            const remStartOfToday = Math.max(0, targetTotal - doneBeforeToday);
+            const baseAlloc = remainingDayKeys.length > 0
+                ? allocateGoal10kAcrossDays(remainingDayKeys, remWeightsMap, remStartOfToday, dailyMaxCap)
+                : { targetsMap: {}, overflowCards: remStartOfToday, totalAllocated: 0 };
+
+            let baseTodayTarget = remainingDayKeys.length > 0
+                ? (baseAlloc.targetsMap[todayKey] || 0)
+                : Math.min(dailyMaxCap, remStartOfToday);
+
+            // Apply 1-Tap Day Mode override for Today
+            let todayTarget = baseTodayTarget;
+            if (remStartOfToday <= 0) {
+                todayTarget = 0;
+            } else if (effectiveDayMode === 'lakad') {
+                todayTarget = 0;
+            } else if (effectiveDayMode === 'peak') {
+                if (baseTodayTarget > 0) {
+                    todayTarget = Math.min(dailyMaxCap, remStartOfToday, Math.max(baseTodayTarget + 5, Math.round(baseTodayTarget * (1 + peakBoostPct / 100))));
+                } else {
+                    // Explicit Peak tap on a Sunday Rest day -> compute gentle boosted Sunday bonus target!
+                    const activeRemWeights = remainingDayKeys.reduce((s, dk) => s + (remWeightsMap[dk] || 0), 0);
+                    const avgUnitPace = activeRemWeights > 0 ? (remStartOfToday / activeRemWeights) : 80;
+                    const sunMult = isRefresherPhaseToday ? refresherMult : 1.0;
+                    todayTarget = Math.min(dailyMaxCap, remStartOfToday, Math.max(15, Math.round(avgUnitPace * sunMult * (1 + peakBoostPct / 100))));
+                }
+            }
+
+            // 4) Auto-Adjust Future Days (tomorrow..targetDate) live for Lakad / Peak / Sobra / Missed!
+            const futureDayKeys = remainingDayKeys.slice(1);
+            const futureWeightsMap = {};
+            futureDayKeys.forEach(dk => { futureWeightsMap[dk] = getDayWeight(dk); });
+            const projectedEndOfToday = Math.max(totalUniqueDone, doneBeforeToday + todayTarget);
+            const remAfterToday = Math.max(0, targetTotal - projectedEndOfToday);
+            const futureAlloc = allocateGoal10kAcrossDays(futureDayKeys, futureWeightsMap, remAfterToday, dailyMaxCap);
+
+            // Build 7-Day Preview Strip (Today + next 6 days)
+            const dowShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+            const preview7Days = [];
+            for (let offset = 0; offset < 7; offset++) {
+                const dk = addDaysToDateKey(todayKey, offset);
+                const dow = getDowFromDateKey(dk);
+                const isPastTarget = dk > targetDate;
+                const isSunRest = sundayRestMode && dow === 0 && !(offset === 0 && effectiveDayMode === 'peak');
+                const isPhase2 = dk > phaseSwitchDate;
+                const isPhase2Start = dk === addDaysToDateKey(phaseSwitchDate, 1);
+                const tgt = offset === 0 ? todayTarget : (isPastTarget ? 0 : (futureAlloc.targetsMap[dk] || 0));
+                preview7Days.push({
+                    dateKey: dk,
+                    shortDate: formatDateKeyShort(dk),
+                    dow,
+                    dowLabel: dowShort[dow],
+                    isToday: offset === 0,
+                    isSunRest,
+                    isLakad: offset === 0 && effectiveDayMode === 'lakad',
+                    isPeak: offset === 0 && effectiveDayMode === 'peak',
+                    isPhase2,
+                    isPhase2Start,
+                    isPastTarget,
+                    target: tgt,
+                    weight: dowWeights[dow] || 0
+                });
+            }
+
+            // 5) Speed & Estimated Time Today (overall speed including eyes-closed audio review!)
+            const speedInfo = computeGoal10kOverallSpeedSec();
+            const remainingTodayCards = Math.max(0, todayTarget - doneTodayNew);
+            const estRemainingSec = remainingTodayCards * speedInfo.secPerCard;
+            const estTotalTodaySec = todayTarget * speedInfo.secPerCard;
+
+            // 6) Theoretical vs Actual Line Graph Data (Start of tracking -> targetDate)
+            let startDateKey = earliestGradKey && earliestGradKey <= todayKey ? earliestGradKey : todayKey;
+            if (startDateKey > targetDate) startDateKey = targetDate;
+
+            const theoEndKey = targetDate >= startDateKey ? targetDate : startDateKey;
+            const totalTheoSpanDays = Math.max(1, diffDateKeys(startDateKey, theoEndKey) + 1);
+            const theoDates = [];
+            let totalTheoWeight = 0;
+            for (let i = 0; i < totalTheoSpanDays; i++) {
+                const dk = addDaysToDateKey(startDateKey, i);
+                const w = getDayWeight(dk);
+                theoDates.push({ dk, w });
+                totalTheoWeight += w;
+            }
+
+            // Build cumulative theoretical & actual points across full timeline
+            const graphEndKey = todayKey > theoEndKey ? todayKey : theoEndKey;
+            const graphSpanDays = Math.max(1, diffDateKeys(startDateKey, graphEndKey) + 1);
+            const series = [];
+            let cumTheoWeight = 0;
+            let cumActual = 0;
+            let theoTodayVal = 0;
+            const theoWeightByKey = {};
+            theoDates.forEach(item => { theoWeightByKey[item.dk] = item.w; });
+
+            for (let i = 0; i < graphSpanDays; i++) {
+                const dk = addDaysToDateKey(startDateKey, i);
+                if (dk <= theoEndKey) {
+                    cumTheoWeight += (theoWeightByKey[dk] || 0);
+                }
+                const theoCum = totalTheoWeight > 0
+                    ? Math.min(targetTotal, (targetTotal * (cumTheoWeight / totalTheoWeight)))
+                    : (dk >= theoEndKey ? targetTotal : 0);
+
+                let actualCum = null;
+                if (dk <= todayKey) {
+                    cumActual += (uniqueDoneByDate[dk] || 0);
+                    actualCum = cumActual;
+                }
+                if (dk === todayKey) {
+                    theoTodayVal = Math.round(theoCum);
+                }
+                series.push({
+                    dk,
+                    dow: getDowFromDateKey(dk),
+                    theoCum: Math.round(theoCum * 10) / 10,
+                    actualCum
+                });
+            }
+            if (todayKey > theoEndKey) theoTodayVal = targetTotal;
+
+            // Status Badge (Ahead / On Track / Behind vs Theoretical Line Today)
+            const deltaVsTheo = totalUniqueDone - theoTodayVal;
+            const onTrackBand = 10;
+            let statusType = 'on_track';
+            let statusLabel = `On Track (${deltaVsTheo >= 0 ? '+' : ''}${deltaVsTheo})`;
+            if (totalUniqueDone >= targetTotal) {
+                statusType = 'ahead';
+                statusLabel = `Goal Hit! (+${(totalUniqueDone - targetTotal).toLocaleString()})`;
+            } else if (deltaVsTheo > onTrackBand) {
+                statusType = 'ahead';
+                statusLabel = `Ahead (+${deltaVsTheo.toLocaleString()} cards)`;
+            } else if (deltaVsTheo < -onTrackBand) {
+                statusType = 'behind';
+                statusLabel = `Behind (${deltaVsTheo.toLocaleString()} cards)`;
+            }
+
+            // L1-L2 due cards count for actionable Lakad / Low reminder
+            const todayStartMs = getTodayStart();
+            const l1l2DueCount = (state.terms || []).filter(t => !t.isNew && !t.isErroneous && (t.level === 1 || t.level === 2) && t.nextReviewDate <= todayStartMs).length;
+
+            // Compute cap overflow (if remaining cards can't fit under dailyMaxCap before targetDate)
+            const capOverflowCards = Math.max(0, futureAlloc.overflowCards + Math.max(0, (remStartOfToday - totalUniqueDone + doneBeforeToday) < 0 ? 0 : 0));
+
+            return {
+                config: { targetTotal, targetDate, phaseSwitchDate, refresherPacePct, sundayRestMode, dailyMaxCap, peakBoostPct },
+                todayKey,
+                todayDow,
+                effectiveDayMode,
+                isRefresherPhaseToday,
+                isSundayRestToday: sundayRestMode && todayDow === 0 && effectiveDayMode !== 'peak',
+                doneTodayNew,
+                todayTarget,
+                baseTodayTarget,
+                remainingTodayCards,
+                totalUniqueDone,
+                remainingTotalCards: Math.max(0, targetTotal - totalUniqueDone),
+                overallPct: Math.min(100, Math.round((totalUniqueDone / Math.max(1, targetTotal)) * 1000) / 10),
+                todayPct: todayTarget > 0 ? Math.min(100, Math.round((doneTodayNew / todayTarget) * 100)) : (doneTodayNew > 0 ? 100 : 0),
+                daysRemaining: Math.max(0, diffDateKeys(todayKey, targetDate)),
+                speedInfo,
+                estRemainingSec,
+                estTotalTodaySec,
+                dowInfo,
+                preview7Days,
+                startDateKey,
+                graphEndKey,
+                series,
+                theoTodayVal,
+                deltaVsTheo,
+                statusType,
+                statusLabel,
+                l1l2DueCount,
+                capOverflowCards: futureAlloc.overflowCards
+            };
+        }
+
+        function renderDynamic10kGoalCard() {
+            const plan = computeDynamic10kGoalPlan();
+            const c = plan.config;
+            const mode = plan.effectiveDayMode;
+
+            // Build SVG Line Graph (Actual vs. Theoretical: start -> Feb 1, 2027)
+            const W = 640, H = 192;
+            const padL = 42, padR = 14, padT = 18, padB = 26;
+            const plotW = W - padL - padR;
+            const plotH = H - padT - padB;
+            const n = Math.max(1, plan.series.length);
+            const maxY = Math.max(c.targetTotal, plan.totalUniqueDone, 100);
+
+            const xAt = (idx) => n <= 1 ? padL + plotW / 2 : padL + (idx / (n - 1)) * plotW;
+            const yAt = (val) => padT + plotH - (Math.max(0, Math.min(maxY, val)) / maxY) * plotH;
+
+            const theoPoints = [];
+            const actualPoints = [];
+            let todayPoint = null;
+            let switchIdx = -1;
+            let todayIdx = -1;
+
+            plan.series.forEach((pt, idx) => {
+                const x = xAt(idx);
+                const yt = yAt(pt.theoCum);
+                theoPoints.push(`${x.toFixed(1)},${yt.toFixed(1)}`);
+                if (pt.actualCum !== null) {
+                    const ya = yAt(pt.actualCum);
+                    actualPoints.push(`${x.toFixed(1)},${ya.toFixed(1)}`);
+                    if (pt.dk === plan.todayKey) {
+                        todayIdx = idx;
+                        todayPoint = { x, y: ya, yt, val: pt.actualCum, theo: Math.round(pt.theoCum), dk: pt.dk };
+                    }
+                }
+                if (pt.dk === c.phaseSwitchDate) switchIdx = idx;
+            });
+
+            const actualAreaPath = actualPoints.length >= 2
+                ? `M ${actualPoints[0]} L ${actualPoints.slice(1).join(' L ')} L ${actualPoints[actualPoints.length - 1].split(',')[0]},${(padT + plotH).toFixed(1)} L ${actualPoints[0].split(',')[0]},${(padT + plotH).toFixed(1)} Z`
+                : '';
+
+            const formatK = (v) => v >= 1000 ? `${(v / 1000).toFixed(v % 1000 === 0 ? 0 : 1)}k` : String(Math.round(v));
+            const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
+                val: maxY * f,
+                y: yAt(maxY * f),
+                label: formatK(maxY * f)
+            }));
+
+            // X-axis clean labels (Start, Switch Date if distinct, Today if distinct, End)
+            const xLabels = [];
+            const pushXLabel = (idx, text, accent = false) => {
+                if (idx < 0 || idx >= n) return;
+                const x = xAt(idx);
+                if (xLabels.some(l => Math.abs(l.x - x) < 52)) return;
+                xLabels.push({ x, text, accent });
+            };
+            pushXLabel(0, formatDateKeyShort(plan.startDateKey));
+            pushXLabel(n - 1, formatDateKeyShort(plan.graphEndKey));
+            if (switchIdx > 0 && switchIdx < n - 1) pushXLabel(switchIdx, `${formatDateKeyShort(c.phaseSwitchDate)} ↗`, true);
+            if (todayIdx > 0 && todayIdx < n - 1) pushXLabel(todayIdx, 'Today', true);
+            if (xLabels.length < 4 && n > 10) {
+                const midIdx = Math.floor(n / 2);
+                pushXLabel(midIdx, formatDateKeyShort(plan.series[midIdx].dk));
+            }
+
+            const actualStrokeColor = plan.statusType === 'ahead' ? '#10b981' : plan.statusType === 'behind' ? '#f59e0b' : '#3b82f6';
+            const statusBadgeCls = plan.statusType === 'ahead'
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : plan.statusType === 'behind'
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                    : 'bg-blue-50 text-blue-700 border-blue-200';
+            const statusIcon = plan.statusType === 'ahead' ? '🚀' : plan.statusType === 'behind' ? '⚡' : '🎯';
+
+            const etaText = plan.todayTarget === 0
+                ? (mode === 'lakad' ? 'Reviews only' : 'Rest day')
+                : plan.remainingTodayCards === 0
+                    ? 'Target Hit! ✅'
+                    : `${formatGoal10kDuration(plan.estRemainingSec)} left`;
+
+            const progressBarColor = mode === 'lakad'
+                ? 'bg-indigo-500'
+                : plan.todayTarget > 0 && plan.doneTodayNew >= plan.todayTarget
+                    ? 'bg-emerald-500'
+                    : mode === 'peak'
+                        ? 'bg-amber-500'
+                        : 'bg-blue-500';
+
+            const switchNextDateShort = formatDateKeyShort(addDaysToDateKey(c.phaseSwitchDate, 1));
+            const targetDateShort = formatDateKeyShort(c.targetDate);
+
+            const previewStripHtml = plan.preview7Days.map(d => {
+                const tileCls = d.isToday
+                    ? (d.isLakad
+                        ? 'bg-indigo-50 border-indigo-300'
+                        : d.isPeak
+                            ? 'bg-amber-50 border-amber-300'
+                            : 'bg-blue-50 border-blue-300')
+                    : d.isSunRest
+                        ? 'bg-slate-50 border-slate-200/80 opacity-85'
+                        : 'bg-slate-50 border-slate-200';
+                const numCls = d.isToday
+                    ? (d.isLakad ? 'text-indigo-700' : d.isPeak ? 'text-amber-700' : 'text-blue-700')
+                    : d.isSunRest
+                        ? 'text-slate-400'
+                        : 'text-slate-800';
+                const miniTag = d.isLakad
+                    ? '🚶'
+                    : d.isPeak
+                        ? '🔥'
+                        : d.isSunRest
+                            ? '⛪'
+                            : d.isPhase2Start
+                                ? '🚀'
+                                : (d.weight >= 1.1 ? '▲' : d.weight <= 0.85 ? '▽' : '');
+                return `
+                    <div class="rounded-2xl border p-2 text-center flex flex-col items-center justify-between min-w-0 transition-all ${tileCls}" title="${d.dowLabel} ${d.shortDate}: ${d.isSunRest ? 'Sunday Rest (0 new cards)' : `${d.target} new cards`} • ${d.isPhase2 ? 'Full Pace (Phase 2)' : `Refresher (${c.refresherPacePct}%)`}">
+                        <div class="flex items-center gap-0.5 text-[10px] font-black uppercase tracking-tight ${d.isToday ? 'text-blue-600' : 'text-slate-500'}">
+                            <span>${d.dowLabel}</span>
+                            ${miniTag ? `<span class="text-[9px] leading-none">${miniTag}</span>` : ''}
+                        </div>
+                        <div class="text-sm md:text-base font-black font-mono leading-tight my-0.5 ${numCls}">${d.isPastTarget ? '—' : d.target}</div>
+                        <div class="text-[9px] font-bold text-slate-400 truncate w-full">${d.isToday ? 'Today' : d.shortDate}</div>
+                    </div>
+                `;
+            }).join('');
+
+            return `
+                <div class="bg-white rounded-3xl border-2 border-slate-200 p-4 md:p-5 shadow-sm space-y-4">
+                    <!-- Row 1: Title, Phase Pill, 1-Tap Day Mode Toggle & Settings ⚙️ -->
+                    <div class="flex flex-wrap items-center justify-between gap-2.5">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                            <div class="w-9 h-9 rounded-2xl bg-blue-100 text-blue-600 flex items-center justify-center text-lg shrink-0">
+                                <i class="ph-fill ph-chart-line-up"></i>
+                            </div>
+                            <div class="min-w-0">
+                                <div class="flex items-center gap-1.5 flex-wrap">
+                                    <h2 class="text-sm md:text-base font-black text-slate-900 tracking-tight">Dynamic 10K Goal Tracker</h2>
+                                    <span class="px-2 py-0.5 rounded-full text-[10px] font-black border ${plan.isRefresherPhaseToday ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}">
+                                        ${plan.isRefresherPhaseToday ? `Phase 1 • ${c.refresherPacePct}%` : 'Phase 2 • Full Pace'}
+                                    </span>
+                                    ${c.sundayRestMode ? `<span class="hidden sm:inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600 border border-slate-200">⛪ Sun Rest</span>` : ''}
+                                </div>
+                                <div class="text-[11px] font-bold text-slate-500 truncate">
+                                    ${plan.totalUniqueDone.toLocaleString()} / ${c.targetTotal.toLocaleString()} unique cards (${plan.overallPct}%) • ${plan.daysRemaining}d left → ${targetDateShort}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="flex items-center gap-1.5 flex-wrap">
+                            <!-- 1-Tap Day Mode Toggle (PH Time Auto-Reset Tomorrow) -->
+                            <div class="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/70 text-[11px] font-extrabold" title="1-Tap Day Mode (resets to Normal tomorrow PH Time)">
+                                <button type="button" onclick="window.setGoal10kDayMode('peak')" class="px-2.5 py-1 rounded-lg transition-all ${mode === 'peak' ? 'bg-amber-500 text-white shadow-sm' : 'text-slate-600 hover:text-slate-800'}">🔥 Peak</button>
+                                <button type="button" onclick="window.setGoal10kDayMode('normal')" class="px-2.5 py-1 rounded-lg transition-all ${mode === 'normal' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-800'}">Normal</button>
+                                <button type="button" onclick="window.setGoal10kDayMode('lakad')" class="px-2.5 py-1 rounded-lg transition-all ${mode === 'lakad' ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-800'}">🚶 Lakad<span class="hidden sm:inline"> / Low</span></button>
+                            </div>
+                            <button type="button" onclick="window.toggleGoal10kSettings()" class="p-2 rounded-xl border transition-colors ${state.showGoal10kSettings ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-200'}" title="Edit 10K Goal Settings">
+                                <i class="ph-bold ph-gear-six text-base"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    ${state.showGoal10kSettings ? `
+                    <!-- Inline Editable Settings Drawer -->
+                    <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-3 fade-in">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-[11px] font-black uppercase tracking-wider text-slate-500 flex items-center gap-1.5"><i class="ph-bold ph-sliders-horizontal text-blue-500"></i> Dynamic Goal Settings</span>
+                            <button type="button" onclick="window.resetGoal10kDefaults()" class="text-[11px] font-bold text-slate-500 hover:text-blue-600">Reset Defaults</button>
+                        </div>
+                        <div class="grid grid-cols-2 md:grid-cols-3 gap-2.5 text-xs">
+                            <label class="block">
+                                <span class="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">Unique Cards Target</span>
+                                <input type="number" min="100" max="50000" step="250" value="${c.targetTotal}" onchange="window.updateGoal10kSetting('targetTotalCards', this.value)" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 font-mono font-bold text-slate-800 outline-none focus:ring-2 focus:ring-blue-400" />
+                            </label>
+                            <label class="block">
+                                <span class="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">Target Date (0 Buffer)</span>
+                                <input type="date" value="${c.targetDate}" onchange="window.updateGoal10kSetting('targetDate', this.value)" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 font-mono font-bold text-slate-800 outline-none focus:ring-2 focus:ring-blue-400" />
+                            </label>
+                            <label class="block">
+                                <span class="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">Refresher Ends (Switch)</span>
+                                <input type="date" value="${c.phaseSwitchDate}" onchange="window.updateGoal10kSetting('phaseSwitchDate', this.value)" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 font-mono font-bold text-slate-800 outline-none focus:ring-2 focus:ring-blue-400" />
+                            </label>
+                            <label class="block">
+                                <span class="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">Refresher Pace (%)</span>
+                                <input type="number" min="10" max="100" step="5" value="${c.refresherPacePct}" onchange="window.updateGoal10kSetting('refresherPacePct', this.value)" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 font-mono font-bold text-slate-800 outline-none focus:ring-2 focus:ring-blue-400" />
+                            </label>
+                            <label class="block">
+                                <span class="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">Safe Daily Max Cap</span>
+                                <input type="number" min="50" max="1000" step="10" value="${c.dailyMaxCap}" onchange="window.updateGoal10kSetting('dailyMaxCap', this.value)" class="w-full px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 font-mono font-bold text-slate-800 outline-none focus:ring-2 focus:ring-blue-400" />
+                            </label>
+                            <div class="flex flex-col justify-end">
+                                <span class="text-[10px] font-extrabold uppercase text-slate-500 block mb-1">Sunday Rest Mode</span>
+                                <button type="button" onclick="window.updateGoal10kSetting('sundayRestMode', ${!c.sundayRestMode})" class="w-full px-2.5 py-1.5 rounded-xl border font-extrabold text-xs flex items-center justify-center gap-1.5 transition-colors ${c.sundayRestMode ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-white text-slate-600 border-slate-200'}">
+                                    <span>${c.sundayRestMode ? '⛪ ON (0 New)' : 'OFF (Active Sun)'}</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                    ` : ''}
+
+                    ${mode === 'lakad' ? `
+                    <!-- Lakad / Low Streak-Safe Reminder Banner -->
+                    <div class="px-3.5 py-2.5 rounded-2xl bg-indigo-50 border border-indigo-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div class="font-bold text-indigo-900">
+                            🛡️ <b>Lakad / Low Mode</b> — 0 new cards today (streak protected!). Focus muna sa <b>L1–L2 reviews</b>${plan.l1l2DueCount > 0 ? ` (${plan.l1l2DueCount} due)` : ''}. Auto-resets to Normal bukas (PH Time).
+                        </div>
+                        ${plan.l1l2DueCount > 0 ? `
+                        <button type="button" onclick="window.startGoal10kL1L2Review()" class="px-3 py-1 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-black shrink-0 transition-colors">
+                            Review L1–L2 (${plan.l1l2DueCount}) →
+                        </button>
+                        ` : ''}
+                    </div>
+                    ` : plan.isSundayRestToday ? `
+                    <div class="px-3.5 py-2 rounded-2xl bg-blue-50 border border-blue-200 text-xs font-bold text-blue-900 flex flex-wrap items-center justify-between gap-2">
+                        <span>⛪ <b>Sunday Rest Mode</b> — 0 new cards today, reviews only! Tap <b>🔥 Peak</b> kung gusto mo mag-bonus new cards.</span>
+                    </div>
+                    ` : ''}
+
+                    <!-- Row 2: Today's New Cards Goal Hero + Progress Bar + Speed ETA -->
+                    <div class="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-2.5">
+                        <div class="flex flex-wrap items-end justify-between gap-3">
+                            <div>
+                                <div class="text-[10px] font-black uppercase tracking-wider text-slate-400 flex items-center gap-1.5 flex-wrap">
+                                    <span>Today's New Cards Goal</span>
+                                    <span class="text-slate-500">• 📊 Wave (${plan.dowInfo.strongDaysLabel} high / ${plan.dowInfo.lightDaysLabel} light)</span>
+                                </div>
+                                <div class="flex items-baseline gap-2 mt-0.5">
+                                    <span class="text-3xl md:text-4xl font-black font-mono tabular-nums ${plan.todayTarget > 0 && plan.doneTodayNew >= plan.todayTarget ? 'text-emerald-600' : 'text-slate-900'}">${plan.doneTodayNew}</span>
+                                    <span class="text-lg font-extrabold font-mono text-slate-400">/ ${plan.todayTarget}</span>
+                                    ${plan.doneTodayNew > plan.todayTarget && plan.todayTarget > 0 ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-700">+${plan.doneTodayNew - plan.todayTarget} sobra!</span>` : ''}
+                                </div>
+                            </div>
+
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <div class="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-right">
+                                    <div class="text-xs md:text-sm font-black font-mono text-slate-800">⏱️ ${etaText}</div>
+                                    <div class="text-[10px] font-bold text-slate-400">${plan.speedInfo.secPerCard.toFixed(1)}s/card • incl. Close-Eye</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                            <div class="h-full ${progressBarColor} rounded-full transition-all duration-500" style="width: ${plan.todayPct}%"></div>
+                        </div>
+
+                        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-500">
+                            <span>${plan.todayTarget > 0 ? `${plan.todayPct}% of today's target${plan.remainingTodayCards > 0 ? ` • ${plan.remainingTodayCards} left today` : ' • Quota cleared!'}` : (plan.doneTodayNew > 0 ? `Bonus ${plan.doneTodayNew} new cards today (spreads relief across remaining days!)` : '0 new cards scheduled today — reviews only')}</span>
+                            <span class="font-mono text-[10px] text-slate-400">Cap: ${c.dailyMaxCap}/d • Full pace ${switchNextDateShort}</span>
+                        </div>
+                        ${plan.capOverflowCards > 0 ? `
+                        <div class="text-[11px] font-extrabold text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-2.5 py-1.5">
+                            ⚠️ Daily cap (${c.dailyMaxCap}/d) reached on peak days — +${plan.capOverflowCards.toLocaleString()} cards overflow. Raise cap or adjust date in ⚙️ Settings.
+                        </div>
+                        ` : ''}
+                    </div>
+
+                    <!-- Row 3: 7-Day Preview Strip (Today + Next 6 Days) -->
+                    <div class="space-y-1.5">
+                        <div class="flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-slate-400">
+                            <span>7-Day Dynamic Preview (Auto-Adjusts on Miss / Surplus)</span>
+                            <span class="font-mono">${plan.todayKey} PH</span>
+                        </div>
+                        <div class="grid grid-cols-7 gap-1.5">
+                            ${previewStripHtml}
+                        </div>
+                    </div>
+
+                    <!-- Row 4: Actual vs. Theoretical Line Graph + Status Badge -->
+                    <div class="pt-3 border-t border-slate-100 space-y-2.5">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                                <div class="text-xs font-black text-slate-800 flex items-center gap-2 flex-wrap">
+                                    <span>Actual vs. Theoretical Curve</span>
+                                    <span class="text-[10px] font-bold text-slate-400">(${formatDateKeyShort(plan.startDateKey)} → ${targetDateShort})</span>
+                                </div>
+                                <div class="flex items-center gap-3 mt-0.5 text-[10px] font-bold text-slate-500">
+                                    <span class="flex items-center gap-1"><span class="inline-block w-3.5 h-0 border-t-2 border-dashed border-indigo-400"></span> Theoretical (${plan.theoTodayVal.toLocaleString()} today)</span>
+                                    <span class="flex items-center gap-1"><span class="inline-block w-3.5 h-0.5 rounded-full" style="background:${actualStrokeColor}"></span> Actual (${plan.totalUniqueDone.toLocaleString()})</span>
+                                </div>
+                            </div>
+                            <div class="px-3 py-1.5 rounded-2xl border text-xs font-black flex items-center gap-1.5 ${statusBadgeCls}">
+                                <span>${statusIcon}</span>
+                                <span>${plan.statusLabel}</span>
+                            </div>
+                        </div>
+
+                        <div class="w-full rounded-2xl bg-slate-50 border border-slate-200/80 p-2 overflow-hidden">
+                            <svg viewBox="0 0 ${W} ${H}" class="w-full h-auto block select-none" role="img" aria-label="Actual vs Theoretical 10K Goal Graph">
+                                <defs>
+                                    <linearGradient id="goal10kActualFill" x1="0" y1="0" x2="0" y2="1">
+                                        <stop offset="0%" stop-color="${actualStrokeColor}" stop-opacity="0.28" />
+                                        <stop offset="100%" stop-color="${actualStrokeColor}" stop-opacity="0.02" />
+                                    </linearGradient>
+                                </defs>
+
+                                <!-- Horizontal Y Gridlines -->
+                                ${yTicks.map(t => `
+                                    <line x1="${padL}" y1="${t.y.toFixed(1)}" x2="${W - padR}" y2="${t.y.toFixed(1)}" stroke="currentColor" class="text-slate-400" stroke-opacity="0.24" stroke-width="1" />
+                                    <text x="${padL - 6}" y="${(t.y + 3).toFixed(1)}" text-anchor="end" font-size="9.5" font-weight="700" fill="currentColor" class="text-slate-400">${t.label}</text>
+                                `).join('')}
+
+                                <!-- Phase 2 Switch Marker (Dec 15 -> Dec 16 Full Pace) -->
+                                ${switchIdx > 0 && switchIdx < n - 1 ? `
+                                    <line x1="${xAt(switchIdx).toFixed(1)}" y1="${padT}" x2="${xAt(switchIdx).toFixed(1)}" y2="${padT + plotH}" stroke="#f59e0b" stroke-opacity="0.55" stroke-width="1.25" stroke-dasharray="3 3" />
+                                    <text x="${Math.min(W - padR - 4, xAt(switchIdx) + 4).toFixed(1)}" y="${padT + 10}" font-size="9" font-weight="800" fill="#f59e0b">Full Pace →</text>
+                                ` : ''}
+
+                                <!-- Theoretical Target Line (Dashed: gentle to Dec 15, flat Sundays, steep Dec 16 -> Feb 1) -->
+                                ${theoPoints.length >= 2 ? `
+                                    <polyline fill="none" stroke="#818cf8" stroke-width="2.2" stroke-dasharray="6 4" stroke-linecap="round" stroke-linejoin="round" points="${theoPoints.join(' ')}" />
+                                ` : ''}
+
+                                <!-- Actual Progress Fill + Solid Line -->
+                                ${actualAreaPath ? `<path d="${actualAreaPath}" fill="url(#goal10kActualFill)" />` : ''}
+                                ${actualPoints.length >= 2 ? `
+                                    <polyline fill="none" stroke="${actualStrokeColor}" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" points="${actualPoints.join(' ')}" />
+                                ` : ''}
+
+                                <!-- Target Goal Dot (Feb 1 = 10,000) -->
+                                <circle cx="${xAt(n - 1).toFixed(1)}" cy="${yAt(c.targetTotal).toFixed(1)}" r="3.5" fill="#818cf8" />
+
+                                <!-- Today Marker Dots (Theoretical vs Actual) -->
+                                ${todayPoint ? `
+                                    <line x1="${todayPoint.x.toFixed(1)}" y1="${Math.min(todayPoint.y, todayPoint.yt).toFixed(1)}" x2="${todayPoint.x.toFixed(1)}" y2="${Math.max(todayPoint.y, todayPoint.yt).toFixed(1)}" stroke="${actualStrokeColor}" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="2 2" />
+                                    <circle cx="${todayPoint.x.toFixed(1)}" cy="${todayPoint.yt.toFixed(1)}" r="3.5" fill="#818cf8" stroke="#0f172a" stroke-width="1.2"><title>Theoretical Today (${todayPoint.dk}): ${todayPoint.theo.toLocaleString()} cards</title></circle>
+                                    <circle cx="${todayPoint.x.toFixed(1)}" cy="${todayPoint.y.toFixed(1)}" r="7" fill="${actualStrokeColor}" fill-opacity="0.24" />
+                                    <circle cx="${todayPoint.x.toFixed(1)}" cy="${todayPoint.y.toFixed(1)}" r="4.2" fill="${actualStrokeColor}" stroke="#ffffff" stroke-width="1.5"><title>Actual Today (${todayPoint.dk}): ${todayPoint.val.toLocaleString()} unique cards</title></circle>
+                                ` : ''}
+
+                                <!-- X-Axis Labels -->
+                                ${xLabels.map(l => `
+                                    <text x="${l.x.toFixed(1)}" y="${H - 7}" text-anchor="${l.x < padL + 24 ? 'start' : l.x > W - padR - 24 ? 'end' : 'middle'}" font-size="9.5" font-weight="${l.accent ? '800' : '700'}" fill="currentColor" class="${l.accent ? 'text-slate-600' : 'text-slate-400'}">${l.text}</text>
+                                `).join('')}
+                            </svg>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        window.setGoal10kDayMode = (mode) => {
+            if (!['peak', 'normal', 'lakad'].includes(mode)) return;
+            const todayKey = getManilaDateKey();
+            state.goal10kDayMode = { dateKey: todayKey, mode };
+            if (mode === 'lakad') {
+                const set = new Set(Array.isArray(state.goal10kProtectedDates) ? state.goal10kProtectedDates : []);
+                set.add(todayKey);
+                state.goal10kProtectedDates = Array.from(set).sort().slice(-90);
+                showToast("🚶 Lakad / Low Mode: 0 new cards today (streak safe!). Focus muna sa L1–L2 reviews.");
+            } else if (mode === 'peak') {
+                showToast("🔥 Peak Day Mode ON! Boosted new cards target today!");
+            } else {
+                showToast("⚡ Normal Dynamic Wave active.");
+            }
+            saveLocalTelemetryOnly(true);
+            renderApp();
+        };
+
+        window.toggleGoal10kSettings = () => {
+            state.showGoal10kSettings = !state.showGoal10kSettings;
+            renderApp();
+        };
+
+        window.updateGoal10kSetting = (field, rawVal) => {
+            if (!state.goal10kConfig || typeof state.goal10kConfig !== 'object') {
+                state.goal10kConfig = { ...DEFAULT_GOAL10K_CONFIG };
+            }
+            if (field === 'targetTotalCards') {
+                const n = Math.round(Number(rawVal));
+                if (!isNaN(n) && n >= 100 && n <= 50000) state.goal10kConfig.targetTotalCards = n;
+            } else if (field === 'targetDate' || field === 'phaseSwitchDate') {
+                if (/^\d{4}-\d{2}-\d{2}$/.test(String(rawVal || ''))) state.goal10kConfig[field] = String(rawVal);
+            } else if (field === 'refresherPacePct') {
+                const n = Math.round(Number(rawVal));
+                if (!isNaN(n) && n >= 10 && n <= 100) state.goal10kConfig.refresherPacePct = n;
+            } else if (field === 'dailyMaxCap') {
+                const n = Math.round(Number(rawVal));
+                if (!isNaN(n) && n >= 50 && n <= 1000) state.goal10kConfig.dailyMaxCap = n;
+            } else if (field === 'sundayRestMode') {
+                state.goal10kConfig.sundayRestMode = Boolean(rawVal);
+            }
+            saveLocalTelemetryOnly(true);
+            renderApp();
+        };
+
+        window.resetGoal10kDefaults = () => {
+            state.goal10kConfig = { ...DEFAULT_GOAL10K_CONFIG };
+            saveLocalTelemetryOnly(true);
+            showToast("Dynamic 10K Goal settings reset to defaults!");
+            renderApp();
+        };
+
+        window.startGoal10kL1L2Review = () => {
+            const todayStart = getTodayStart();
+            let l1l2Due = (state.terms || []).filter(t => !t.isNew && !t.isErroneous && (t.level === 1 || t.level === 2) && t.nextReviewDate <= todayStart);
+            if (l1l2Due.length === 0) {
+                window.startSession('review');
+                return;
+            }
+            shuffleArray(l1l2Due);
+            const startTopScore = computeTopnotcherIndex().score;
+            sessionCardDurations = [];
+            state.sessionLastImpact = null;
+            state.sessionData = {
+                type: 'review',
+                queue: l1l2Due,
+                initialQueueLength: l1l2Due.length,
+                startTopScore,
+                tamedInSession: 0,
+                answeredInSession: 0
+            };
+            state.currentCardIndex = 0;
+            state.timeLeft = state.timePerCard;
+            initCardSessionState();
+            window.setView('session');
+            manageTimer();
+            manageEtaInterval();
+        };
+
         // --- STREAMING_CHUNK:Dashboard UI ---
         function renderDashboard() {
             const todayStart = getTodayStart();
@@ -8985,6 +9956,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 </div>
 
                 ${ownerTopnotcherMiniHtml}
+
+                <!-- Compact Dynamic 10K Goal Tracker (Wave + Two-Phase + Sunday Rest + Actual vs Theoretical Graph) -->
+                ${renderDynamic10kGoalCard()}
 
                 <!-- Deck / Folder Selector -->
                 <div class="bg-white p-4 md:p-6 rounded-3xl border-2 border-slate-200 shadow-sm relative overflow-hidden">
