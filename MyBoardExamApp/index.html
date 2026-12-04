@@ -458,6 +458,7 @@
             statsFolderId: 'all', 
             analyticsFolderId: 'all',
             analyticsHeatmapRange: 'this_week', // 'today' | 'this_week' | 'last_week' | 'all'
+            analyticsHeatmapType: 'total', // 'total' | 'new' | 'review'
             analyticsSelectedSlot: null, // Selected cell key for tap inspection on phone
             analyticsNewTriedBasis: '14d', // '7d' | '14d' | 'all' | 'active' (Rate basis for Feb 2027 total cards projection)
             showBulk: false,
@@ -708,8 +709,23 @@
                     const lc = Number(lb.c) || 0, cc = Number(cb.c) || 0;
                     const lw = Number(lb.w) || 0, cw = Number(cb.w) || 0;
                     const ls = Number(lb.s) || 0, cs = Number(cb.s) || 0;
-                    if (lc > cc || lw > cw) localHadNewer = true;
-                    hrsOut[hk] = { c: Math.max(lc, cc), w: Math.max(lw, cw), s: Math.max(ls, cs) };
+                    const lnc = Number(lb.nc) || 0, cnc = Number(cb.nc) || 0;
+                    const lnw = Number(lb.nw) || 0, cnw = Number(cb.nw) || 0;
+                    const lns = Number(lb.ns) || 0, cns = Number(cb.ns) || 0;
+                    const lrc = Number(lb.rc) || 0, crc = Number(cb.rc) || 0;
+                    const lrw = Number(lb.rw) || 0, crw = Number(cb.rw) || 0;
+                    const lrs = Number(lb.rs) || 0, crs = Number(cb.rs) || 0;
+                    if (lc > cc || lw > cw || lnc > cnc || lnw > cnw || lrc > crc || lrw > crw) localHadNewer = true;
+                    const mergedBucket = { c: Math.max(lc, cc), w: Math.max(lw, cw), s: Math.max(ls, cs) };
+                    const nc = Math.max(lnc, cnc), nw = Math.max(lnw, cnw), ns = Math.max(lns, cns);
+                    const rc = Math.max(lrc, crc), rw = Math.max(lrw, crw), rs = Math.max(lrs, crs);
+                    if (nc > 0) mergedBucket.nc = nc;
+                    if (nw > 0) mergedBucket.nw = nw;
+                    if (ns > 0) mergedBucket.ns = ns;
+                    if (rc > 0) mergedBucket.rc = rc;
+                    if (rw > 0) mergedBucket.rw = rw;
+                    if (rs > 0) mergedBucket.rs = rs;
+                    hrsOut[hk] = mergedBucket;
                 });
                 merged[dk] = hrsOut;
             });
@@ -4662,7 +4678,7 @@
             window.setView(returnView);
         };
 
-        function recordActivityEvent(answerType, durationSec) {
+        function recordActivityEvent(answerType, durationSec, isNewCard = false) {
             if (!state.activityLog || typeof state.activityLog !== 'object') state.activityLog = {};
             const now = new Date();
             const dateStr = now.toLocaleDateString('en-CA'); // YYYY-MM-DD (local date)
@@ -4672,9 +4688,20 @@
                 state.activityLog[dateStr][hourStr] = { c: 0, w: 0, s: 0 };
             }
             const bucket = state.activityLog[dateStr][hourStr];
+            const dur = Number(durationSec) || 8;
             if (answerType === 'wrong') bucket.w = (bucket.w || 0) + 1;
             else bucket.c = (bucket.c || 0) + 1;
-            bucket.s = Math.round(((bucket.s || 0) + (Number(durationSec) || 8)) * 10) / 10;
+            bucket.s = Math.round(((bucket.s || 0) + dur) * 10) / 10;
+
+            if (isNewCard) {
+                if (answerType === 'wrong') bucket.nw = (bucket.nw || 0) + 1;
+                else bucket.nc = (bucket.nc || 0) + 1;
+                bucket.ns = Math.round(((bucket.ns || 0) + dur) * 10) / 10;
+            } else {
+                if (answerType === 'wrong') bucket.rw = (bucket.rw || 0) + 1;
+                else bucket.rc = (bucket.rc || 0) + 1;
+                bucket.rs = Math.round(((bucket.rs || 0) + dur) * 10) / 10;
+            }
         }
 
         window.handleAnswer = (answerType, opts = {}) => {
@@ -4718,7 +4745,7 @@
             const ordersBeforeMap = {};
             getOrGenerateDailyOrders().orders.forEach(o => { ordersBeforeMap[o.cat] = o.rawProgress; });
 
-            recordActivityEvent(answerType, clampedSec);
+            recordActivityEvent(answerType, clampedSec, wasNew);
 
             // Compute next level / nextReviewDate
             let nextQueue = [...state.sessionData.queue];
@@ -7952,6 +7979,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             state.analyticsHeatmapRange = range;
             state.analyticsSelectedSlot = null;
             renderApp();
+        };
+        window.setAnalyticsHeatmapType = (type) => {
+            if (['total', 'new', 'review'].includes(type)) {
+                state.analyticsHeatmapType = type;
+                state.analyticsSelectedSlot = null;
+                renderApp();
+            }
         };
         window.selectAnalyticsHeatmapSlot = (slotKey) => {
             state.analyticsSelectedSlot = state.analyticsSelectedSlot === slotKey ? null : slotKey;
@@ -11847,41 +11881,172 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 </div>
             `;
 
-            // --- 7. STUDY RHYTHM & TIME-OF-DAY HEATMAP (Today / This Week / Last Week / All Time) ---
+            // --- 7. STUDY RHYTHM & TIME-OF-DAY HEATMAP (Total / New / Review × Today / This Week / Last Week / All Time) ---
             const formatHourShort = (h) => h === 0 ? '12a' : h === 12 ? '12p' : h < 12 ? `${h}a` : `${h - 12}p`;
             const formatHourFull = (h) => h === 0 ? '12:00 AM' : h === 12 ? '12:00 PM' : h < 12 ? `${h}:00 AM` : `${h - 12}:00 PM`;
             const toLocalDateKey = (dt) => dt.toLocaleDateString('en-CA');
 
-            // Merge live activityLog (exact c, w, s) + read-only historical fallback from card lastReviewedDate (no double counting!)
-            const mergedLog = {};
-            const liveLog = (state.activityLog && typeof state.activityLog === 'object') ? state.activityLog : {};
-            Object.keys(liveLog).forEach(dKey => {
-                mergedLog[dKey] = {};
-                const hrsObj = liveLog[dKey] || {};
-                Object.keys(hrsObj).forEach(hKey => {
-                    const b = hrsObj[hKey] || {};
-                    const c = Number(b.c) || 0;
-                    const w = Number(b.w) || 0;
-                    const s = Number(b.s) || 0;
-                    if (c + w > 0) {
-                        mergedLog[dKey][hKey] = { count: c + w, c, w, s, isLive: true };
+            const activeType = ['total', 'new', 'review'].includes(state.analyticsHeatmapType) ? state.analyticsHeatmapType : 'total';
+            const heatTheme = activeType === 'new'
+                ? {
+                    label: 'New Cards',
+                    shortLabel: 'New',
+                    barHex: '#3b82f6',
+                    selHex: '#1d4ed8',
+                    iconCls: 'text-blue-500',
+                    textCls: 'text-blue-700',
+                    pillActiveCls: 'bg-blue-600 text-white shadow-sm',
+                    pillHoverCls: 'hover:bg-blue-50 hover:text-blue-700',
+                    scales: [
+                        'bg-blue-100 border-blue-200 text-blue-800',
+                        'bg-blue-200 border-blue-300 text-blue-900',
+                        'bg-blue-500 border-blue-600 text-white',
+                        'bg-blue-700 border-blue-800 text-white shadow-sm'
+                    ],
+                    legendSwatches: [
+                        'bg-blue-100 border-blue-200',
+                        'bg-blue-200 border-blue-300',
+                        'bg-blue-500 border-blue-600',
+                        'bg-blue-700 border-blue-800'
+                    ],
+                    todayBarSwatch: 'bg-blue-500'
+                }
+                : activeType === 'review'
+                    ? {
+                        label: 'Review Cards',
+                        shortLabel: 'Review',
+                        barHex: '#f59e0b',
+                        selHex: '#d97706',
+                        iconCls: 'text-amber-500',
+                        textCls: 'text-amber-700',
+                        pillActiveCls: 'bg-amber-500 text-white shadow-sm',
+                        pillHoverCls: 'hover:bg-amber-50 hover:text-amber-700',
+                        scales: [
+                            'bg-amber-100 border-amber-200 text-amber-800',
+                            'bg-amber-200/90 border-amber-300 text-amber-900',
+                            'bg-amber-500 border-amber-600 text-white',
+                            'bg-amber-600 border-amber-700 text-white shadow-sm'
+                        ],
+                        legendSwatches: [
+                            'bg-amber-100 border-amber-200',
+                            'bg-amber-200/90 border-amber-300',
+                            'bg-amber-500 border-amber-600',
+                            'bg-amber-600 border-amber-700'
+                        ],
+                        todayBarSwatch: 'bg-amber-500'
                     }
-                });
+                    : {
+                        label: 'Total Cards',
+                        shortLabel: 'Total',
+                        barHex: '#10b981',
+                        selHex: '#0284c7',
+                        iconCls: 'text-emerald-500',
+                        textCls: 'text-emerald-700',
+                        pillActiveCls: 'bg-emerald-600 text-white shadow-sm',
+                        pillHoverCls: 'hover:bg-emerald-50 hover:text-emerald-700',
+                        scales: [
+                            'bg-emerald-100 border-emerald-200 text-emerald-800',
+                            'bg-emerald-300 border-emerald-400 text-emerald-950',
+                            'bg-emerald-500 border-emerald-600 text-white',
+                            'bg-emerald-700 border-emerald-800 text-white shadow-sm'
+                        ],
+                        legendSwatches: [
+                            'bg-emerald-100 border-emerald-200',
+                            'bg-emerald-300 border-emerald-400',
+                            'bg-emerald-500 border-emerald-600',
+                            'bg-emerald-700 border-emerald-800'
+                        ],
+                        todayBarSwatch: 'bg-emerald-500'
+                    };
+
+            // Pre-index historical card timestamps by date+hour (exact New from graduatedDate; Review-only from distinct lastReviewedDate!)
+            const gradBySlot = {};
+            const histRevBySlot = {};
+            scopedTerms.forEach(t => {
+                if (t.isErroneous) return;
+                let gradSlotId = '';
+                if (!t.isNew && Number(t.graduatedDate) > 0) {
+                    const gdt = new Date(Number(t.graduatedDate));
+                    const gdKey = toLocalDateKey(gdt);
+                    const ghKey = String(gdt.getHours());
+                    gradSlotId = `${gdKey}_${ghKey}`;
+                    if (!gradBySlot[gdKey]) gradBySlot[gdKey] = {};
+                    gradBySlot[gdKey][ghKey] = (gradBySlot[gdKey][ghKey] || 0) + 1;
+                }
+                if (Number(t.lastReviewedDate) > 0) {
+                    const rdt = new Date(Number(t.lastReviewedDate));
+                    const rdKey = toLocalDateKey(rdt);
+                    const rhKey = String(rdt.getHours());
+                    const revSlotId = `${rdKey}_${rhKey}`;
+                    // Count as historical review only if distinct from graduation hour (or legacy card without graduatedDate)
+                    if (!gradSlotId || revSlotId !== gradSlotId) {
+                        if (!histRevBySlot[rdKey]) histRevBySlot[rdKey] = {};
+                        histRevBySlot[rdKey][rhKey] = (histRevBySlot[rdKey][rhKey] || 0) + 1;
+                    }
+                }
             });
 
-            // Historical fallback from existing card lastReviewedDate timestamps for past date/hour slots without live log
-            scopedTerms.forEach(t => {
-                if (t.lastReviewedDate && t.lastReviewedDate > 0) {
-                    const dt = new Date(t.lastReviewedDate);
-                    const dKey = toLocalDateKey(dt);
-                    const hKey = String(dt.getHours());
-                    if (liveLog[dKey] && liveLog[dKey][hKey]) return; // Live bucket takes precedence
-                    if (!mergedLog[dKey]) mergedLog[dKey] = {};
-                    if (!mergedLog[dKey][hKey]) {
-                        mergedLog[dKey][hKey] = { count: 0, c: 0, w: 0, s: 0, isLive: false };
+            // Merge live activityLog (with Total/New/Review split) + historical card timestamp fallback (zero double-counting!)
+            const mergedLog = {};
+            const liveLog = (state.activityLog && typeof state.activityLog === 'object') ? state.activityLog : {};
+            const allSlotDates = new Set([
+                ...Object.keys(liveLog),
+                ...Object.keys(gradBySlot),
+                ...Object.keys(histRevBySlot)
+            ]);
+
+            allSlotDates.forEach(dKey => {
+                const liveHrs = liveLog[dKey] || {};
+                const gHrs = gradBySlot[dKey] || {};
+                const rHrs = histRevBySlot[dKey] || {};
+                const allHrs = new Set([...Object.keys(liveHrs), ...Object.keys(gHrs), ...Object.keys(rHrs)]);
+                allHrs.forEach(hKey => {
+                    const b = liveHrs[hKey];
+                    let totalCell, newCell, revCell;
+                    if (b && ((Number(b.c) || 0) + (Number(b.w) || 0) > 0)) {
+                        const c = Number(b.c) || 0;
+                        const w = Number(b.w) || 0;
+                        const s = Number(b.s) || 0;
+                        const totN = c + w;
+                        const nc = Number(b.nc) || 0;
+                        const nw = Number(b.nw) || 0;
+                        const ns = Number(b.ns) || 0;
+                        const rc = Number(b.rc) || 0;
+                        const rw = Number(b.rw) || 0;
+                        const rs = Number(b.rs) || 0;
+                        const hasSplitLive = (nc + nw + rc + rw) > 0;
+                        totalCell = { count: totN, c, w, s, isLive: true };
+                        if (hasSplitLive) {
+                            newCell = { count: nc + nw, c: nc, w: nw, s: ns, isLive: (nc + nw) > 0 };
+                            revCell = { count: rc + rw, c: rc, w: rw, s: rs, isLive: (rc + rw) > 0 };
+                        } else {
+                            // Legacy live bucket (before split tracking): estimate New from exact graduatedDate in same hour, Review = remainder!
+                            const gCnt = Math.min(totN, Number(gHrs[hKey]) || 0);
+                            newCell = { count: gCnt, c: 0, w: 0, s: 0, isLive: false };
+                            revCell = { count: Math.max(0, totN - gCnt), c: 0, w: 0, s: 0, isLive: false };
+                        }
+                    } else {
+                        const gCnt = Number(gHrs[hKey]) || 0;
+                        const rCnt = Number(rHrs[hKey]) || 0;
+                        newCell = { count: gCnt, c: 0, w: 0, s: 0, isLive: false };
+                        revCell = { count: rCnt, c: 0, w: 0, s: 0, isLive: false };
+                        totalCell = { count: gCnt + rCnt, c: 0, w: 0, s: 0, isLive: false };
                     }
-                    mergedLog[dKey][hKey].count += 1;
-                }
+
+                    const picked = activeType === 'new' ? newCell : activeType === 'review' ? revCell : totalCell;
+                    if (picked.count > 0 || totalCell.count > 0) {
+                        if (!mergedLog[dKey]) mergedLog[dKey] = {};
+                        mergedLog[dKey][hKey] = {
+                            count: picked.count,
+                            c: picked.c,
+                            w: picked.w,
+                            s: picked.s,
+                            isLive: picked.isLive,
+                            newCount: newCell.count,
+                            revCount: revCell.count
+                        };
+                    }
+                });
             });
 
             const activeRange = state.analyticsHeatmapRange || 'this_week';
@@ -11903,7 +12068,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 for (let h = 0; h < 24; h++) {
                     const cell = (mergedLog[todayKeyStr] && mergedLog[todayKeyStr][String(h)])
                         ? { ...mergedLog[todayKeyStr][String(h)] }
-                        : { count: 0, c: 0, w: 0, s: 0, isLive: false };
+                        : { count: 0, c: 0, w: 0, s: 0, isLive: false, newCount: 0, revCount: 0 };
                     hrs.push(cell);
                 }
                 heatmapRows.push({ rowKey: todayKeyStr, label: 'Today', subLabel: todayKeyStr.slice(5), hours: hrs });
@@ -11918,7 +12083,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     for (let h = 0; h < 24; h++) {
                         const cell = (mergedLog[dKey] && mergedLog[dKey][String(h)])
                             ? { ...mergedLog[dKey][String(h)] }
-                            : { count: 0, c: 0, w: 0, s: 0, isLive: false };
+                            : { count: 0, c: 0, w: 0, s: 0, isLive: false, newCount: 0, revCount: 0 };
                         hrs.push(cell);
                     }
                     heatmapRows.push({
@@ -11931,12 +12096,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 }
             } else {
                 // 'all' -> Aggregate across ALL dates into Mon..Sun × 24 hours!
-                const allDateKeys = Object.keys(mergedLog).sort();
+                const allDateKeys = Object.keys(mergedLog).filter(dk => {
+                    const dayObj = mergedLog[dk] || {};
+                    return Object.keys(dayObj).some(hk => (dayObj[hk]?.count || 0) > 0);
+                }).sort();
                 rangeSubtitle = allDateKeys.length > 0
-                    ? `All Time (${allDateKeys.length} active days)`
+                    ? `All Time (${allDateKeys.length} active day${allDateKeys.length === 1 ? '' : 's'})`
                     : 'All Time';
                 for (let d = 0; d < 7; d++) {
-                    const hrs = Array.from({ length: 24 }, () => ({ count: 0, c: 0, w: 0, s: 0, isLive: false }));
+                    const hrs = Array.from({ length: 24 }, () => ({ count: 0, c: 0, w: 0, s: 0, isLive: false, newCount: 0, revCount: 0 }));
                     heatmapRows.push({ rowKey: `dow_${d}`, label: dayNamesShort[d], subLabel: 'All', hours: hrs });
                 }
                 allDateKeys.forEach(dKey => {
@@ -11952,15 +12120,19 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             dst.c += src.c || 0;
                             dst.w += src.w || 0;
                             dst.s += src.s || 0;
+                            dst.newCount += src.newCount || 0;
+                            dst.revCount += src.revCount || 0;
                             if (src.isLive) dst.isLive = true;
                         }
                     });
                 });
             }
 
-            // Compute summary insights across the active range
+            // Compute summary insights across the active range & active type (Total / New / Review)
             const hourlyTotals = Array.from({ length: 24 }, (_, h) => ({ h, count: 0, c: 0, w: 0, s: 0 }));
             let periodTotalCards = 0;
+            let periodNewCards = 0;
+            let periodRevCards = 0;
             let periodLiveCards = 0;
             let periodLiveCorrect = 0;
             let periodLiveSeconds = 0;
@@ -11971,6 +12143,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 row.hours.forEach((cell, h) => {
                     if (cell.count > maxCellCount) maxCellCount = cell.count;
                     periodTotalCards += cell.count;
+                    periodNewCards += cell.newCount || 0;
+                    periodRevCards += cell.revCount || 0;
                     hourlyTotals[h].count += cell.count;
                     if (cell.c + cell.w > 0) {
                         hourlyTotals[h].c += cell.c;
@@ -12003,30 +12177,33 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const getHeatCellColor = (count) => {
                 if (!count || count <= 0) return 'bg-slate-100 border-slate-200/70 text-slate-300';
                 const ratio = count / maxCellCount;
-                if (ratio <= 0.25) return 'bg-emerald-100 border-emerald-200 text-emerald-800';
-                if (ratio <= 0.50) return 'bg-emerald-300 border-emerald-400 text-emerald-950';
-                if (ratio <= 0.78) return 'bg-emerald-500 border-emerald-600 text-white';
-                return 'bg-emerald-700 border-emerald-800 text-white shadow-sm';
+                if (ratio <= 0.25) return heatTheme.scales[0];
+                if (ratio <= 0.50) return heatTheme.scales[1];
+                if (ratio <= 0.78) return heatTheme.scales[2];
+                return heatTheme.scales[3];
             };
 
             const formatSlotDetailText = (slot) => {
-                if (!slot || slot.count <= 0) return 'No cards answered in this hour.';
+                if (!slot || slot.count <= 0) return `No ${heatTheme.label.toLowerCase()} in this hour.`;
                 const hrRange = `${formatHourFull(slot.hour)} – ${formatHourFull((slot.hour + 1) % 24)}`;
+                const splitHint = (activeType === 'total' && ((slot.newCount || 0) > 0 || (slot.revCount || 0) > 0))
+                    ? ` <span class="text-slate-500">(${slot.newCount || 0} New • ${slot.revCount || 0} Rev)</span>`
+                    : '';
                 const liveTot = slot.c + slot.w;
                 if (liveTot > 0 && slot.s > 0) {
                     const acc = Math.round((slot.c / liveTot) * 100);
                     const secPerCard = (slot.s / liveTot).toFixed(1);
                     const cardsPerMin = (liveTot / (slot.s / 60)).toFixed(1);
-                    return `<b>${slot.rowLabel} • ${hrRange}:</b> <span class="text-emerald-700 font-black">${slot.count} cards</span> • ${acc}% accuracy (${slot.c}✓/${slot.w}✗) • <b>${cardsPerMin} cards/min</b> (${secPerCard}s/card)`;
+                    return `<b>${slot.rowLabel} • ${hrRange}:</b> <span class="${heatTheme.textCls} font-black">${slot.count} ${heatTheme.shortLabel.toLowerCase()}</span>${splitHint} • ${acc}% accuracy (${slot.c}✓/${slot.w}✗) • <b>${cardsPerMin} cards/min</b> (${secPerCard}s/card)`;
                 }
-                return `<b>${slot.rowLabel} • ${hrRange}:</b> <span class="text-emerald-700 font-black">${slot.count} cards</span> <span class="text-slate-400">(from card review timestamps; live speed & accuracy tracks automatically going forward)</span>`;
+                return `<b>${slot.rowLabel} • ${hrRange}:</b> <span class="${heatTheme.textCls} font-black">${slot.count} ${heatTheme.shortLabel.toLowerCase()}</span>${splitHint} <span class="text-slate-400">(from card timestamps; live speed & accuracy tracks automatically going forward)</span>`;
             };
 
             // Render either 24-Hour Vertical Bar Chart (Today) OR 7x24 Heatmap Matrix (This Week / Last Week / All Time)
             let heatmapBodyHtml = '';
             if (activeRange === 'today') {
                 const todayRow = heatmapRows[0];
-                // Compute 7-Day Ghost Pace average per hour from the 7 calendar days prior to today
+                // Compute 7-Day Ghost Pace average per hour (for the active type: Total / New / Review!)
                 const ghostSums = Array(24).fill(0);
                 let ghostActiveDays = 0;
                 for (let back = 1; back <= 7; back++) {
@@ -12067,13 +12244,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     const liveTot = cell.c + cell.w;
                     const accTxt = liveTot > 0 ? ` • ${Math.round((cell.c / liveTot) * 100)}% acc` : '';
                     const ghostTxt = hasGhostPace ? ` • 7d Avg: ${ghostAvg[h]}` : '';
-                    const fill = isSel ? '#0284c7' : cell.count > 0 ? '#10b981' : '#e2e8f0';
+                    const fill = isSel ? heatTheme.selHex : cell.count > 0 ? heatTheme.barHex : '#94a3b8';
+                    const fillOp = cell.count > 0 || isSel ? '1' : '0.28';
                     return `
                         <g class="cursor-pointer" onclick="window.selectAnalyticsHeatmapSlot('${slotKey}')">
-                            <title>${formatHourFull(h)}: ${cell.count} cards${accTxt}${ghostTxt}</title>
-                            <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bW.toFixed(1)}" height="${bh.toFixed(1)}" rx="5" fill="${fill}" />
-                            ${cell.count > 0 ? `<text x="${(x + bW / 2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="800" fill="#065f46">${cell.count}</text>` : ''}
-                            ${h % 2 === 0 ? `<text x="${(x + bW / 2).toFixed(1)}" y="${hSvgH - 9}" text-anchor="middle" font-size="9" font-weight="700" fill="#64748b">${formatHourShort(h)}</text>` : ''}
+                            <title>${formatHourFull(h)}: ${cell.count} ${heatTheme.label.toLowerCase()}${accTxt}${ghostTxt}</title>
+                            <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bW.toFixed(1)}" height="${bh.toFixed(1)}" rx="5" fill="${fill}" fill-opacity="${fillOp}" />
+                            ${cell.count > 0 ? `<text x="${(x + bW / 2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="800" fill="currentColor" class="${heatTheme.textCls}">${cell.count}</text>` : ''}
+                            ${h % 2 === 0 ? `<text x="${(x + bW / 2).toFixed(1)}" y="${hSvgH - 9}" text-anchor="middle" font-size="9" font-weight="700" fill="currentColor" class="text-slate-400">${formatHourShort(h)}</text>` : ''}
                         </g>
                     `;
                 }).join('');
@@ -12088,7 +12266,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     });
                     const polyStr = ghostPts.map(p => `${p.cx.toFixed(1)},${p.cy.toFixed(1)}`).join(' ');
                     const dotsSvg = ghostPts.filter(p => p.val > 0).map(p =>
-                        `<circle cx="${p.cx.toFixed(1)}" cy="${p.cy.toFixed(1)}" r="2.6" fill="#6366f1" opacity="0.72"><title>7-Day Ghost Pace (${formatHourShort(p.h)}): ${p.val} cards avg</title></circle>`
+                        `<circle cx="${p.cx.toFixed(1)}" cy="${p.cy.toFixed(1)}" r="2.6" fill="#6366f1" opacity="0.72"><title>7-Day Ghost Pace (${formatHourShort(p.h)}): ${p.val} avg</title></circle>`
                     ).join('');
                     ghostPaceSvg = `
                         <polyline points="${polyStr}" fill="none" stroke="#6366f1" stroke-width="2" stroke-dasharray="4 4" stroke-linecap="round" stroke-linejoin="round" opacity="0.65" pointer-events="none" />
@@ -12099,14 +12277,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 heatmapBodyHtml = `
                     <div class="w-full overflow-x-auto">
                         <div class="flex items-center justify-end gap-3 text-[10px] font-bold text-slate-500 mb-1 pr-1">
-                            <span class="flex items-center gap-1"><span class="w-3 h-2 rounded-sm bg-emerald-500 inline-block"></span> Today</span>
+                            <span class="flex items-center gap-1"><span class="w-3 h-2 rounded-sm ${heatTheme.todayBarSwatch} inline-block"></span> Today (${heatTheme.shortLabel})</span>
                             ${hasGhostPace
                                 ? `<span class="flex items-center gap-1 text-indigo-600"><span class="w-4 border-t-2 border-dashed border-indigo-500 inline-block"></span> 7-Day Ghost Pace (${ghostActiveDays}d avg)</span>`
                                 : `<span class="text-slate-400">7-Day Ghost Pace appears after 1+ prior logged day</span>`
                             }
                         </div>
                         <svg viewBox="0 0 ${hSvgW} ${hSvgH}" class="w-full min-w-[540px] h-auto select-none">
-                            <line x1="${hPadL}" y1="${hPadT + hPlotH}" x2="${hSvgW - hPadR}" y2="${hPadT + hPlotH}" stroke="#e2e8f0" stroke-width="1.5" />
+                            <line x1="${hPadL}" y1="${hPadT + hPlotH}" x2="${hSvgW - hPadR}" y2="${hPadT + hPlotH}" stroke="currentColor" class="text-slate-400" stroke-opacity="0.3" stroke-width="1.5" />
                             ${todayBarsSvg}
                             ${ghostPaceSvg}
                         </svg>
@@ -12123,6 +12301,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         const slotKey = `${row.rowKey}_${h}`;
                         const isSel = state.analyticsSelectedSlot === slotKey;
                         const liveTot = cell.c + cell.w;
+                        const splitTip = (activeType === 'total' && ((cell.newCount || 0) > 0 || (cell.revCount || 0) > 0))
+                            ? ` (${cell.newCount || 0} New • ${cell.revCount || 0} Rev)`
+                            : '';
                         const rateTip = (liveTot > 0 && cell.s > 0)
                             ? ` • ${Math.round((cell.c / liveTot) * 100)}% acc • ${(liveTot / (cell.s / 60)).toFixed(1)} cards/min`
                             : '';
@@ -12131,7 +12312,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 type="button"
                                 onclick="window.selectAnalyticsHeatmapSlot('${slotKey}')"
                                 class="h-7 md:h-8 rounded-md border text-[9px] font-black flex items-center justify-center transition-all ${getHeatCellColor(cell.count)} ${isSel ? 'ring-2 ring-blue-500 scale-110 z-10' : 'hover:scale-105'}"
-                                title="${row.label} ${row.subLabel !== 'All' ? row.subLabel : ''} • ${formatHourFull(h)}: ${cell.count} cards${rateTip}"
+                                title="${row.label} ${row.subLabel !== 'All' ? row.subLabel : ''} • ${formatHourFull(h)}: ${cell.count} ${heatTheme.shortLabel.toLowerCase()}${splitTip}${rateTip}"
                             >
                                 ${cell.count > 0 ? cell.count : ''}
                             </button>
@@ -12140,11 +12321,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     return `
                         <div class="grid items-center gap-1" style="grid-template-columns: 62px repeat(24, minmax(22px, 1fr)) 36px;">
                             <div class="text-left pr-1">
-                                <span class="text-[11px] font-extrabold ${row.isToday ? 'text-emerald-700' : 'text-slate-700'} block leading-tight">${row.label}</span>
+                                <span class="text-[11px] font-extrabold ${row.isToday ? heatTheme.textCls : 'text-slate-700'} block leading-tight">${row.label}</span>
                                 ${row.subLabel !== 'All' ? `<span class="text-[9px] font-semibold text-slate-400 block leading-tight">${row.subLabel}</span>` : ''}
                             </div>
                             ${cellsHtml}
-                            <div class="text-right text-[10px] font-black ${rowTotal > 0 ? 'text-emerald-700' : 'text-slate-300'} pl-1">${rowTotal > 0 ? rowTotal : '–'}</div>
+                            <div class="text-right text-[10px] font-black ${rowTotal > 0 ? heatTheme.textCls : 'text-slate-300'} pl-1">${rowTotal > 0 ? rowTotal : '–'}</div>
                         </div>
                     `;
                 }).join('');
@@ -12167,6 +12348,19 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const periodPaceText = (periodLiveCards > 0 && periodLiveSeconds > 0)
                 ? `${(periodLiveCards / (periodLiveSeconds / 60)).toFixed(1)} cards/min • ${Math.round((periodLiveCorrect / periodLiveCards) * 100)}% acc`
                 : `${activeHoursCount} active hour${activeHoursCount === 1 ? '' : 's'}`;
+            const periodSplitSub = activeType === 'total'
+                ? `${periodNewCards.toLocaleString()} New • ${periodRevCards.toLocaleString()} Rev`
+                : periodPaceText;
+
+            const typePills = [
+                { id: 'total', label: '📊 Total', activeCls: 'bg-emerald-600 text-white shadow-sm', hoverCls: 'hover:bg-emerald-50 hover:text-emerald-700' },
+                { id: 'new', label: '✨ New', activeCls: 'bg-blue-600 text-white shadow-sm', hoverCls: 'hover:bg-blue-50 hover:text-blue-700' },
+                { id: 'review', label: '🔁 Review', activeCls: 'bg-amber-500 text-white shadow-sm', hoverCls: 'hover:bg-amber-50 hover:text-amber-700' }
+            ].map(tp => `
+                <button type="button" onclick="window.setAnalyticsHeatmapType('${tp.id}')" class="px-2.5 py-1 rounded-lg text-xs font-extrabold transition-all ${activeType === tp.id ? tp.activeCls : `text-slate-600 ${tp.hoverCls}`}">
+                    ${tp.label}
+                </button>
+            `).join('');
 
             const rangePills = [
                 { id: 'today', label: 'Today' },
@@ -12174,22 +12368,29 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 { id: 'last_week', label: 'Last Week' },
                 { id: 'all', label: 'All Time' }
             ].map(r => `
-                <button type="button" onclick="window.setAnalyticsHeatmapRange('${r.id}')" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${activeRange === r.id ? 'bg-emerald-600 text-white shadow-sm' : 'bg-slate-100 text-slate-600 hover:bg-emerald-50 hover:text-emerald-700'}">
+                <button type="button" onclick="window.setAnalyticsHeatmapRange('${r.id}')" class="px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${activeRange === r.id ? heatTheme.pillActiveCls : `bg-slate-100 text-slate-600 ${heatTheme.pillHoverCls}`}">
                     ${r.label}
                 </button>
             `).join('');
 
             const studyRhythmHtml = `
                 <div class="bg-white p-5 md:p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
-                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
                         <div>
-                            <h2 class="text-base md:text-lg font-extrabold text-slate-800 flex items-center gap-2">
-                                <i class="ph-fill ph-clock-afternoon text-emerald-500 text-xl"></i> Study Rhythm & Time-of-Day Heatmap
+                            <h2 class="text-base md:text-lg font-extrabold text-slate-800 flex items-center gap-2 flex-wrap">
+                                <i class="ph-fill ph-clock-afternoon ${heatTheme.iconCls} text-xl"></i>
+                                <span>Study Rhythm & Time-of-Day Heatmap</span>
+                                <span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-slate-100 ${heatTheme.textCls} border border-slate-200">${heatTheme.label}</span>
                             </h2>
-                            <p class="text-xs text-slate-500">${rangeSubtitle} — Tap any box/bar to inspect exact cards, accuracy & speed rate at that hour.</p>
+                            <p class="text-xs text-slate-500">${rangeSubtitle} — Toggle Total / New / Review or tap any box/bar to inspect accuracy &amp; speed at that hour.</p>
                         </div>
-                        <div class="flex items-center gap-1.5 flex-wrap">
-                            ${rangePills}
+                        <div class="flex items-center gap-2 flex-wrap">
+                            <div class="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200/70">
+                                ${typePills}
+                            </div>
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                                ${rangePills}
+                            </div>
                         </div>
                     </div>
 
@@ -12197,22 +12398,22 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                         <div class="p-3 rounded-2xl bg-emerald-50/80 border border-emerald-200/80 flex items-center justify-between gap-2">
                             <div>
-                                <span class="text-[10px] font-black uppercase tracking-wider text-emerald-700 block">🔥 Peak Hour</span>
+                                <span class="text-[10px] font-black uppercase tracking-wider text-emerald-700 block">🔥 Peak Hour (${heatTheme.shortLabel})</span>
                                 <span class="text-sm font-black text-emerald-950">${peakHourObj && peakHourObj.count > 0 ? `${formatHourFull(peakHourObj.h)} (${peakHourObj.count})` : 'No activity yet'}</span>
                             </div>
                             <i class="ph-fill ph-fire text-2xl text-emerald-500/70"></i>
                         </div>
                         <div class="p-3 rounded-2xl bg-blue-50/80 border border-blue-200/80 flex items-center justify-between gap-2">
                             <div>
-                                <span class="text-[10px] font-black uppercase tracking-wider text-blue-700 block">⚡ Sharpest Rate Hour</span>
-                                <span class="text-sm font-black text-blue-950">${bestRateHourObj ? `${formatHourFull(bestRateHourObj.h)} (${Math.round((bestRateHourObj.c / (bestRateHourObj.c + bestRateHourObj.w)) * 100)}% • ${(bestRateHourObj.s > 0 ? ((bestRateHourObj.c + bestRateHourObj.w) / (bestRateHourObj.s / 60)).toFixed(1) : '–')}/m)` : 'Tracks live next review'}</span>
+                                <span class="text-[10px] font-black uppercase tracking-wider text-blue-700 block">⚡ Sharpest Rate (${heatTheme.shortLabel})</span>
+                                <span class="text-sm font-black text-blue-950">${bestRateHourObj ? `${formatHourFull(bestRateHourObj.h)} (${Math.round((bestRateHourObj.c / (bestRateHourObj.c + bestRateHourObj.w)) * 100)}% • ${(bestRateHourObj.s > 0 ? ((bestRateHourObj.c + bestRateHourObj.w) / (bestRateHourObj.s / 60)).toFixed(1) : '–')}/m)` : 'Tracks live next session'}</span>
                             </div>
                             <i class="ph-fill ph-lightning text-2xl text-blue-500/70"></i>
                         </div>
                         <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2">
                             <div>
-                                <span class="text-[10px] font-black uppercase tracking-wider text-slate-500 block">📊 Period Volume</span>
-                                <span class="text-sm font-black text-slate-900">${periodTotalCards.toLocaleString()} cards <span class="text-[11px] font-bold text-slate-500">(${periodPaceText})</span></span>
+                                <span class="text-[10px] font-black uppercase tracking-wider text-slate-500 block">📊 ${heatTheme.label} Volume</span>
+                                <span class="text-sm font-black text-slate-900">${periodTotalCards.toLocaleString()} cards <span class="text-[11px] font-bold text-slate-500">(${periodSplitSub})</span></span>
                             </div>
                             <i class="ph-fill ph-chart-bar text-2xl text-slate-400/70"></i>
                         </div>
@@ -12224,16 +12425,16 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
                         <div class="text-slate-600 font-medium">
                             ${selectedSlotObj
-                                ? `<i class="ph-fill ph-clock text-emerald-600 mr-1"></i>${formatSlotDetailText(selectedSlotObj)}`
-                                : `<span class="text-slate-400"><i class="ph-bold ph-hand-tap mr-1"></i>Tap any green cell or bar to view exact accuracy & cards/min speed for that hour.</span>`}
+                                ? `<i class="ph-fill ph-clock ${heatTheme.textCls} mr-1"></i>${formatSlotDetailText(selectedSlotObj)}`
+                                : `<span class="text-slate-400"><i class="ph-bold ph-hand-tap mr-1"></i>Tap any cell or bar to view exact ${heatTheme.label.toLowerCase()}, accuracy &amp; cards/min speed for that hour.</span>`}
                         </div>
                         <div class="flex items-center gap-1.5 text-[10px] font-bold text-slate-400 shrink-0">
                             <span>Less</span>
                             <span class="w-3.5 h-3.5 rounded bg-slate-100 border border-slate-200 inline-block"></span>
-                            <span class="w-3.5 h-3.5 rounded bg-emerald-100 border border-emerald-200 inline-block"></span>
-                            <span class="w-3.5 h-3.5 rounded bg-emerald-300 border border-emerald-400 inline-block"></span>
-                            <span class="w-3.5 h-3.5 rounded bg-emerald-500 border border-emerald-600 inline-block"></span>
-                            <span class="w-3.5 h-3.5 rounded bg-emerald-700 border border-emerald-800 inline-block"></span>
+                            <span class="w-3.5 h-3.5 rounded ${heatTheme.legendSwatches[0]} border inline-block"></span>
+                            <span class="w-3.5 h-3.5 rounded ${heatTheme.legendSwatches[1]} border inline-block"></span>
+                            <span class="w-3.5 h-3.5 rounded ${heatTheme.legendSwatches[2]} border inline-block"></span>
+                            <span class="w-3.5 h-3.5 rounded ${heatTheme.legendSwatches[3]} border inline-block"></span>
                             <span>More</span>
                         </div>
                     </div>
