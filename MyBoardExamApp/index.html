@@ -6454,6 +6454,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             keepAliveTimer: null,
             handOffPauseTimer: null,
             autoAdvanceTimer: null,
+            voiceEnabled: false,
+            voiceSupported: false,
+            voiceListening: false,
+            voicePaused: false,
+            voiceRecognition: null,
+            voiceRestartTimer: null,
+            voiceSilenceCount: 0,
+            voiceLastHeard: '',
+            voiceErrorMsg: '',
             audioCtx: null,
             keydownHandler: null,
             orientationHandler: null
@@ -6515,13 +6524,368 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 } else if (kind === 'repeat') {
                     playNote(660, 0, 0.06, 0.09);
                     playNote(660, 0.085, 0.06, 0.09);
+                } else if (kind === 'mic_open') {
+                    playNote(659.25, 0, 0.055, 0.08, 'sine');
+                    playNote(880.0, 0.055, 0.075, 0.09, 'sine');
                 }
             } catch (e) {}
         }
 
+        function getCloseEyeSpeechRecCtor() {
+            return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+        }
+
+        function stopCloseEyeVoiceRecognition() {
+            if (closeEyeState.voiceRestartTimer) {
+                clearTimeout(closeEyeState.voiceRestartTimer);
+                closeEyeState.voiceRestartTimer = null;
+            }
+            closeEyeState.voiceListening = false;
+            const rec = closeEyeState.voiceRecognition;
+            closeEyeState.voiceRecognition = null;
+            if (rec) {
+                try {
+                    rec.onstart = null;
+                    rec.onresult = null;
+                    rec.onerror = null;
+                    rec.onend = null;
+                    rec.abort();
+                } catch (e) {}
+            }
+        }
+
+        function scheduleCloseEyeVoiceListen(delayMs = 200, playChime = true) {
+            const S = closeEyeState;
+            if (!S.active || !S.voiceEnabled || S.voicePaused || S.isSpeaking || S.phase === 'SESSION_DONE') return;
+            if (S.voiceRestartTimer) clearTimeout(S.voiceRestartTimer);
+            S.voiceRestartTimer = setTimeout(() => {
+                S.voiceRestartTimer = null;
+                startCloseEyeVoiceRecognition(playChime);
+            }, delayMs);
+        }
+
+        function mapNatoWordToSlot(word) {
+            const w = String(word || '').toLowerCase();
+            if (w === 'alpha' || w === 'alfa') return 'A';
+            if (w === 'bravo' || w === 'brabo') return 'B';
+            if (w === 'charlie' || w === 'charly' || w === 'charley') return 'C';
+            if (w === 'delta' || w === 'delto') return 'D';
+            return null;
+        }
+
+        function parseCloseEyeVoiceCommand(rawTranscript) {
+            const t = String(rawTranscript || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+            if (!t) return null;
+
+            // 1. Instant 1-Step Lock: "Final Alpha / Bravo / Charlie / Delta" (or "Alpha Final")
+            const finalFirst = t.match(/\b(?:final|lock)\s+(?:choice\s+)?(alpha|alfa|bravo|brabo|charlie|charly|charley|delta|delto)\b/);
+            if (finalFirst) return { type: 'final_slot', slot: mapNatoWordToSlot(finalFirst[1]) };
+            const finalSecond = t.match(/\b(alpha|alfa|bravo|brabo|charlie|charly|charley|delta|delto)\s+(?:final|lock)\b/);
+            if (finalSecond) return { type: 'final_slot', slot: mapNatoWordToSlot(finalSecond[1]) };
+
+            // 2. Repeat commands (check specific multi-word forms BEFORE bare "repeat"!)
+            if (/\brepeat\s+all\b|\bread\s+all\b/.test(t)) return { type: 'repeat_all' };
+            if (/\brepeat\s+choices?\b|\bread\s+choices?\b|\bchoices?\s+only\b/.test(t)) return { type: 'repeat_choices' };
+            if (/\brepeat(?:\s+question)?\b/.test(t)) return { type: 'repeat_question' };
+
+            // 3. Single NATO Choice: "Alpha / Bravo / Charlie / Delta" (takes LAST spoken NATO word if user self-corrects!)
+            const natoMatches = [...t.matchAll(/\b(alpha|alfa|bravo|brabo|charlie|charly|charley|delta|delto)\b/g)];
+            if (natoMatches.length > 0) {
+                const slot = mapNatoWordToSlot(natoMatches[natoMatches.length - 1][1]);
+                if (slot) return { type: 'select_slot', slot };
+            }
+
+            // 4. Confirm / Yes
+            if (/\b(?:yes|yeah|yep|confirm|final)\b/.test(t)) return { type: 'yes' };
+
+            // 5. Perfect (New Intake Correct -> Level 4)
+            if (/\b(?:perfect|level\s*4|level\s*four)\b/.test(t)) return { type: 'perfect' };
+
+            // 6. Next / Continue
+            if (/\b(?:next|continue|level\s*1|level\s*one)\b/.test(t)) return { type: 'next' };
+
+            // 7. Start
+            if (/\b(?:start|begin|go)\b/.test(t)) return { type: 'start' };
+
+            // 8. Pause mic
+            if (/\b(?:pause|stop\s+listening|mute)\b/.test(t)) return { type: 'pause' };
+
+            return null;
+        }
+
+        function executeCloseEyeVoiceCommand(cmd, rawTranscript = '') {
+            const S = closeEyeState;
+            if (!S.active || !cmd) return false;
+            stopCloseEyeVoiceRecognition();
+            S.voiceSilenceCount = 0;
+            S.voiceLastHeard = String(rawTranscript || '').trim().slice(0, 48);
+
+            if (cmd.type === 'pause') {
+                S.voicePaused = true;
+                playCloseEyeTone('tap_choice');
+                safeHaptic(20);
+                updateCloseEyeDOM();
+                speakCloseEye(['Voice paused. Tap anywhere to resume.']);
+                return true;
+            }
+
+            if (S.phase === 'CALIBRATING' || S.phase === 'READY_TO_START') {
+                if (cmd.type === 'start' || cmd.type === 'yes' || cmd.type === 'next') {
+                    S.phase = 'READY_TO_START';
+                    handleCloseEyeSlotTap('A');
+                    return true;
+                }
+                updateCloseEyeDOM();
+                scheduleCloseEyeVoiceListen(260, false);
+                return false;
+            }
+
+            if (S.phase === 'SESSION_DONE') {
+                window.exitCloseEyeMode(true);
+                return true;
+            }
+
+            if (S.phase === 'READING_CARD') {
+                if (cmd.type === 'repeat_question') {
+                    handleCloseEyeTwoFingerTap();
+                    return true;
+                }
+                if (cmd.type === 'repeat_all') {
+                    handleCloseEyeFullRepeat(false);
+                    return true;
+                }
+                if (cmd.type === 'repeat_choices') {
+                    S.selectedSlot = null;
+                    S.confirmStage = 0;
+                    playCloseEyeTone('repeat');
+                    safeHaptic([20, 25, 20]);
+                    updateCloseEyeDOM();
+                    speakCloseEyeChoicesOnly('Repeating choices.');
+                    return true;
+                }
+                if (cmd.type === 'select_slot') {
+                    const data = getCloseEyeCurrentCardSpokenData();
+                    if (!data || !data.isMcq) return false;
+                    const opt = data.options.find(o => o.displayLetter === cmd.slot);
+                    if (!opt) {
+                        playCloseEyeTone('wrong');
+                        speakCloseEye([`There is no choice ${cmd.slot} on this question.`]);
+                        return true;
+                    }
+                    stopCloseEyeSpeech();
+                    S.selectedSlot = cmd.slot;
+                    S.confirmStage = 2; // Voice 2-step: reads choice + asks final answer so "Yes" locks immediately!
+                    playCloseEyeTone('confirm_ask');
+                    safeHaptic([20, 30, 20]);
+                    updateCloseEyeDOM();
+                    speakCloseEye([`${cmd.slot}. ${opt.cleanText}.`, `Is ${cmd.slot} your final answer?`]);
+                    return true;
+                }
+                if (cmd.type === 'final_slot') {
+                    const data = getCloseEyeCurrentCardSpokenData();
+                    if (!data || !data.isMcq) return false;
+                    const opt = data.options.find(o => o.displayLetter === cmd.slot);
+                    if (!opt) {
+                        playCloseEyeTone('wrong');
+                        speakCloseEye([`There is no choice ${cmd.slot} on this question.`]);
+                        return true;
+                    }
+                    stopCloseEyeSpeech();
+                    lockCloseEyeAnswer(cmd.slot, data, opt);
+                    return true;
+                }
+                if (cmd.type === 'yes') {
+                    if (S.selectedSlot) {
+                        const data = getCloseEyeCurrentCardSpokenData();
+                        const opt = data && data.options ? data.options.find(o => o.displayLetter === S.selectedSlot) : null;
+                        if (data && opt) {
+                            stopCloseEyeSpeech();
+                            lockCloseEyeAnswer(S.selectedSlot, data, opt);
+                            return true;
+                        }
+                    } else {
+                        playCloseEyeTone('tap_choice');
+                        speakCloseEye(['Say Alpha, Bravo, Charlie, or Delta first.']);
+                        return true;
+                    }
+                }
+                updateCloseEyeDOM();
+                scheduleCloseEyeVoiceListen(260, false);
+                return false;
+            }
+
+            if (S.phase === 'RESULT_FEEDBACK') {
+                if (cmd.type === 'perfect') {
+                    if (canCloseEyeUpgradeToPerfect()) {
+                        upgradeLastCloseEyeIntakeToPerfect();
+                        return true;
+                    }
+                    if (S.lastResult && !S.lastResult.isCorrect) {
+                        speakCloseEye(['Wrong answers stay at Level 1. Say Next.']);
+                        return true;
+                    }
+                }
+                if (cmd.type === 'repeat_question' || cmd.type === 'repeat_all' || cmd.type === 'repeat_choices') {
+                    handleCloseEyeTwoFingerTap();
+                    return true;
+                }
+                if (cmd.type === 'next' || cmd.type === 'start' || cmd.type === 'yes') {
+                    playCloseEyeTone('tap_choice');
+                    safeHaptic(20);
+                    advanceCloseEyeFromResultFeedback();
+                    return true;
+                }
+                updateCloseEyeDOM();
+                scheduleCloseEyeVoiceListen(260, false);
+                return false;
+            }
+            return false;
+        }
+
+        function startCloseEyeVoiceRecognition(playChime = false) {
+            const S = closeEyeState;
+            if (!S.active || !S.voiceEnabled || S.voicePaused || S.isSpeaking || S.phase === 'SESSION_DONE') return;
+            const RecCtor = getCloseEyeSpeechRecCtor();
+            if (!RecCtor) {
+                S.voiceSupported = false;
+                S.voiceEnabled = false;
+                S.voiceErrorMsg = 'Voice commands not supported on this browser.';
+                updateCloseEyeDOM();
+                return;
+            }
+            stopCloseEyeVoiceRecognition();
+
+            let handledThisCycle = false;
+            try {
+                const rec = new RecCtor();
+                rec.lang = 'en-US';
+                rec.continuous = false;
+                rec.interimResults = true;
+                rec.maxAlternatives = 3;
+                S.voiceRecognition = rec;
+
+                rec.onstart = () => {
+                    if (!S.active || S.voiceRecognition !== rec) return;
+                    S.voiceListening = true;
+                    S.voiceErrorMsg = '';
+                    if (playChime) playCloseEyeTone('mic_open');
+                    updateCloseEyeDOM();
+                };
+
+                rec.onresult = (event) => {
+                    if (!S.active || S.voiceRecognition !== rec || handledThisCycle) return;
+                    let latestText = '';
+                    for (let i = event.resultIndex; i < event.results.length; i++) {
+                        const res = event.results[i];
+                        if (!res || !res[0]) continue;
+                        latestText = res[0].transcript || '';
+                        if (res.isFinal) {
+                            for (let a = 0; a < res.length; a++) {
+                                const altTxt = res[a] && res[a].transcript ? res[a].transcript : '';
+                                const cmd = parseCloseEyeVoiceCommand(altTxt);
+                                if (cmd) {
+                                    handledThisCycle = true;
+                                    executeCloseEyeVoiceCommand(cmd, altTxt);
+                                    return;
+                                }
+                            }
+                            if (latestText.trim()) {
+                                S.voiceLastHeard = latestText.trim().slice(0, 48);
+                                updateCloseEyeDOM();
+                            }
+                        } else if (latestText.trim()) {
+                            // Live preview while user is still speaking
+                            S.voiceLastHeard = `${latestText.trim().slice(0, 42)}…`;
+                            updateCloseEyeDOM();
+                        }
+                    }
+                };
+
+                rec.onerror = (ev) => {
+                    if (!S.active || S.voiceRecognition !== rec) return;
+                    const errCode = ev && ev.error ? ev.error : 'unknown';
+                    if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+                        handledThisCycle = true;
+                        S.voiceEnabled = false;
+                        S.voiceListening = false;
+                        S.voiceErrorMsg = 'Mic blocked — allow microphone permission in Chrome settings.';
+                        stopCloseEyeVoiceRecognition();
+                        updateCloseEyeDOM();
+                        return;
+                    }
+                    if (errCode === 'no-speech') {
+                        S.voiceSilenceCount = (S.voiceSilenceCount || 0) + 1;
+                        if (S.voiceSilenceCount >= 6) {
+                            handledThisCycle = true;
+                            S.voicePaused = true;
+                            stopCloseEyeVoiceRecognition();
+                            updateCloseEyeDOM();
+                            speakCloseEye(['Voice paused due to silence. Tap anywhere to resume.']);
+                            return;
+                        }
+                    }
+                };
+
+                rec.onend = () => {
+                    if (S.voiceRecognition === rec) {
+                        S.voiceRecognition = null;
+                    }
+                    S.voiceListening = false;
+                    updateCloseEyeDOM();
+                    if (!handledThisCycle && S.active && S.voiceEnabled && !S.voicePaused && !S.isSpeaking && S.phase !== 'SESSION_DONE') {
+                        scheduleCloseEyeVoiceListen(320, false);
+                    }
+                };
+
+                rec.start();
+            } catch (e) {
+                S.voiceListening = false;
+                S.voiceRecognition = null;
+                updateCloseEyeDOM();
+            }
+        }
+
+        window.toggleCloseEyeVoiceMode = (e) => {
+            if (e) e.stopPropagation();
+            const S = closeEyeState;
+            if (!S.active) return;
+            const RecCtor = getCloseEyeSpeechRecCtor();
+            if (!RecCtor) {
+                showToast("Voice commands require Android Chrome or Desktop Chrome/Edge.", "error");
+                return;
+            }
+            S.voiceSupported = true;
+            if (S.voiceEnabled && !S.voicePaused) {
+                S.voiceEnabled = false;
+                S.voicePaused = false;
+                S.voiceLastHeard = '';
+                stopCloseEyeVoiceRecognition();
+                playCloseEyeTone('tap_choice');
+                updateCloseEyeDOM();
+                speakCloseEye(['Voice commands off.']);
+            } else {
+                S.voiceEnabled = true;
+                S.voicePaused = false;
+                S.voiceSilenceCount = 0;
+                S.voiceErrorMsg = '';
+                S.voiceLastHeard = '';
+                playCloseEyeTone('mic_open');
+                updateCloseEyeDOM();
+                if (S.phase === 'CALIBRATING' || S.phase === 'READY_TO_START') {
+                    S.phase = 'READY_TO_START';
+                    speakCloseEye(['Voice commands ready. Say Start, or tap anywhere.']);
+                } else if (S.isSpeaking) {
+                    // Will auto-open mic right when current speech ends!
+                } else {
+                    startCloseEyeVoiceRecognition(false);
+                }
+            }
+        };
+
         function stopCloseEyeSpeech() {
             closeEyeState.ttsRun++;
             closeEyeState.isSpeaking = false;
+            stopCloseEyeVoiceRecognition();
             if (closeEyeState.keepAliveTimer) {
                 clearInterval(closeEyeState.keepAliveTimer);
                 closeEyeState.keepAliveTimer = null;
@@ -6585,6 +6949,10 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     }
                     updateCloseEyeDOM();
                     if (onComplete) onComplete();
+                    // Auto-open mic cleanly after TTS finishes (200ms anti-echo tail!)
+                    if (closeEyeState.active && closeEyeState.voiceEnabled && !closeEyeState.voicePaused && !closeEyeState.isSpeaking && closeEyeState.phase !== 'SESSION_DONE') {
+                        scheduleCloseEyeVoiceListen(200, true);
+                    }
                     return;
                 }
                 try {
@@ -6702,6 +7070,17 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const data = getCloseEyeCurrentCardSpokenData();
             if (!data || !data.isMcq) return;
             speakCloseEye([prefix, data.stem]);
+        }
+
+        function speakCloseEyeChoicesOnly(prefix = 'Repeating choices.') {
+            const data = getCloseEyeCurrentCardSpokenData();
+            if (!data || !data.isMcq) return;
+            const segs = [];
+            if (prefix) segs.push(prefix);
+            data.options.forEach(o => {
+                segs.push(`Choice ${o.displayLetter}. ${o.cleanText}`);
+            });
+            speakCloseEye(segs);
         }
 
         async function loadAndSpeakCurrentCloseEyeCard(forceRegenTts = false) {
@@ -6869,9 +7248,82 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             return true;
         }
 
+        function lockCloseEyeAnswer(slot, data, opt) {
+            const S = closeEyeState;
+            // Review: Correct (+1 level) / Wrong (Auto Level 1)
+            // New Intake (1-Pass): Wrong -> Auto Level 1 (+1d) | Correct -> Saved Level 1 (+1d), quick tap/Next = Level 1 OR hold/Perfect = Level 4 (+15d)!
+            const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
+            const isCorrect = Boolean(opt.isCorrect);
+            const correctOpt = data.options.find(o => o.isCorrect) || opt;
+            const answeredCardId = data.card.id;
+            const gradeRes = window.handleAnswer(isCorrect ? 'correct' : 'wrong', { fromCloseEye: true }) || { newLevel: isCorrect ? (isIntake ? 1 : 2) : 1, sessionFinishedNow: false, newlyLocked: false };
+
+            S.cardsDoneCount++;
+            if (isCorrect) S.cardsCorrectCount++;
+            S.lastResult = {
+                cardId: answeredCardId,
+                isIntake,
+                isCorrect,
+                upgradedToPerfect: false,
+                chosenLetter: slot,
+                correctLetter: correctOpt.displayLetter,
+                correctText: correctOpt.cleanText,
+                correctRawText: correctOpt.rawText,
+                newLevel: gradeRes.newLevel,
+                newlyLocked: gradeRes.newlyLocked,
+                sessionFinishedNow: gradeRes.sessionFinishedNow
+            };
+            S.phase = 'RESULT_FEEDBACK';
+            S.selectedSlot = null;
+            S.confirmStage = 0;
+            updateCloseEyeDOM();
+
+            const isVoice = Boolean(S.voiceEnabled && !S.voicePaused);
+            const isOneFinger = S.touchMode === '1finger';
+            const nextCue = S.cardsDoneCount <= 2
+                ? (isVoice ? ' Say Next for next question.' : isOneFinger ? ' Tap anywhere for next question.' : ' Lift and tap any finger for next question.')
+                : '';
+            if (isCorrect) {
+                playCloseEyeTone('correct');
+                safeHaptic([35, 35, 65]);
+                if (isIntake) {
+                    const intakeCorrectMsg = isVoice
+                        ? (S.cardsDoneCount <= 2
+                            ? 'Your answer is correct! Say Next for Level 1, or Perfect for Level 4.'
+                            : 'Correct! Say Next or Perfect.')
+                        : isOneFinger
+                            ? (S.cardsDoneCount <= 2
+                                ? 'Your answer is correct! Tap for Level 1, or hold for Perfect.'
+                                : 'Correct! Tap for Level 1, or hold for Perfect.')
+                            : ('Your answer is correct! Graduated to Level 1.' + nextCue);
+                    speakCloseEye([intakeCorrectMsg]);
+                } else {
+                    const lvlMsg = gradeRes.newlyLocked
+                        ? 'Your answer is correct! Locked in for February 2027!'
+                        : `Your answer is correct! Level ${gradeRes.newLevel}.`;
+                    speakCloseEye([lvlMsg + nextCue]);
+                }
+            } else {
+                playCloseEyeTone('wrong');
+                safeHaptic([80, 45, 80]);
+                const wrongPrefix = isIntake ? 'Wrong. Saved to Level 1.' : 'Wrong. Back to Level 1.';
+                speakCloseEye([`${wrongPrefix} The correct answer is ${correctOpt.displayLetter}. ${correctOpt.cleanText}.${nextCue}`]);
+            }
+        }
+
         function handleCloseEyeSlotTap(slot) {
             if (!closeEyeState.active) return;
             const S = closeEyeState;
+
+            // Voice Hybrid: If voice was paused due to silence or "Pause", tapping anywhere wakes mic right up!
+            if (S.voiceEnabled && S.voicePaused && S.phase !== 'SESSION_DONE') {
+                S.voicePaused = false;
+                S.voiceSilenceCount = 0;
+                stopCloseEyeSpeech();
+                startCloseEyeVoiceRecognition(true);
+                updateCloseEyeDOM();
+                return;
+            }
 
             if (S.phase === 'CALIBRATING') {
                 // Only allowed directly in 1-finger mode
@@ -6904,6 +7356,16 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
 
             if (S.phase === 'READING_CARD') {
+                // Voice Mode Tap-to-Interrupt: 1 tap anywhere while TTS is reading cuts TTS and opens Mic immediately!
+                if (S.voiceEnabled && !S.voicePaused && S.isSpeaking) {
+                    stopCloseEyeSpeech();
+                    S.voiceSilenceCount = 0;
+                    safeHaptic(18);
+                    startCloseEyeVoiceRecognition(true);
+                    updateCloseEyeDOM();
+                    return;
+                }
+
                 const data = getCloseEyeCurrentCardSpokenData();
                 if (!data || !data.isMcq) return;
                 const opt = data.options.find(o => o.displayLetter === slot);
@@ -6935,60 +7397,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     speakCloseEye([`Is ${slot} your final answer?`]);
                 } else if (S.confirmStage === 2) {
                     // 3rd tap on SAME choice -> LOCK ANSWER!
-                    // Review: Correct (+1 level) / Wrong (Auto Level 1)
-                    // New Intake (1-Pass): Wrong -> Auto Level 1 (+1d) | Correct -> Saved Level 1 (+1d), quick tap = next OR hold 0.6s = Perfect (Lvl 4 +15d)!
-                    const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
-                    const isCorrect = Boolean(opt.isCorrect);
-                    const correctOpt = data.options.find(o => o.isCorrect) || opt;
-                    const answeredCardId = data.card.id;
-                    const gradeRes = window.handleAnswer(isCorrect ? 'correct' : 'wrong', { fromCloseEye: true }) || { newLevel: isCorrect ? (isIntake ? 1 : 2) : 1, sessionFinishedNow: false, newlyLocked: false };
-
-                    S.cardsDoneCount++;
-                    if (isCorrect) S.cardsCorrectCount++;
-                    S.lastResult = {
-                        cardId: answeredCardId,
-                        isIntake,
-                        isCorrect,
-                        upgradedToPerfect: false,
-                        chosenLetter: slot,
-                        correctLetter: correctOpt.displayLetter,
-                        correctText: correctOpt.cleanText,
-                        correctRawText: correctOpt.rawText,
-                        newLevel: gradeRes.newLevel,
-                        newlyLocked: gradeRes.newlyLocked,
-                        sessionFinishedNow: gradeRes.sessionFinishedNow
-                    };
-                    S.phase = 'RESULT_FEEDBACK';
-                    S.selectedSlot = null;
-                    S.confirmStage = 0;
-                    updateCloseEyeDOM();
-
-                    const isOneFinger = S.touchMode === '1finger';
-                    const nextCue = S.cardsDoneCount <= 2
-                        ? (isOneFinger ? ' Tap anywhere for next question.' : ' Lift and tap any finger for next question.')
-                        : '';
-                    if (isCorrect) {
-                        playCloseEyeTone('correct');
-                        safeHaptic([35, 35, 65]);
-                        if (isIntake) {
-                            const intakeCorrectMsg = isOneFinger
-                                ? (S.cardsDoneCount <= 2
-                                    ? 'Your answer is correct! Tap for Level 1, or hold for Perfect.'
-                                    : 'Correct! Tap for Level 1, or hold for Perfect.')
-                                : ('Your answer is correct! Graduated to Level 1.' + nextCue);
-                            speakCloseEye([intakeCorrectMsg]);
-                        } else {
-                            const lvlMsg = gradeRes.newlyLocked
-                                ? 'Your answer is correct! Locked in for February 2027!'
-                                : `Your answer is correct! Level ${gradeRes.newLevel}.`;
-                            speakCloseEye([lvlMsg + nextCue]);
-                        }
-                    } else {
-                        playCloseEyeTone('wrong');
-                        safeHaptic([80, 45, 80]);
-                        const wrongPrefix = isIntake ? 'Wrong. Saved to Level 1.' : 'Wrong. Back to Level 1.';
-                        speakCloseEye([`${wrongPrefix} The correct answer is ${correctOpt.displayLetter}. ${correctOpt.cleanText}.${nextCue}`]);
-                    }
+                    lockCloseEyeAnswer(slot, data, opt);
                 }
             }
         }
@@ -7400,9 +7809,30 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const modeBtn = document.getElementById('ce-mode-btn');
             if (modeBtn) modeBtn.textContent = S.touchMode === '4finger' ? '🖐️ 4-Finger' : '👆 1-Finger';
 
+            const voiceBtn = document.getElementById('ce-voice-btn');
+            if (voiceBtn) {
+                if (!S.voiceEnabled) {
+                    voiceBtn.className = 'px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 font-bold text-[11px]';
+                    voiceBtn.textContent = '🎙️ Voice';
+                } else if (S.voicePaused) {
+                    voiceBtn.className = 'px-2 py-1 rounded-lg bg-amber-950/80 text-amber-300 border border-amber-600/80 font-bold text-[11px]';
+                    voiceBtn.textContent = '🎙️ Paused';
+                } else if (S.voiceListening) {
+                    voiceBtn.className = 'px-2 py-1 rounded-lg bg-rose-600 text-white border border-rose-400 font-black text-[11px] animate-pulse';
+                    voiceBtn.textContent = '🎙️ Listening';
+                } else {
+                    voiceBtn.className = 'px-2 py-1 rounded-lg bg-emerald-950/80 text-emerald-300 border border-emerald-600/80 font-bold text-[11px]';
+                    voiceBtn.textContent = '🎙️ Voice ON';
+                }
+            }
+
             const gestureHintEl = document.getElementById('ce-gesture-hint');
             if (gestureHintEl) {
-                if (S.touchMode === '1finger') {
+                if (S.voiceEnabled) {
+                    gestureHintEl.textContent = isIntake
+                        ? '🎙️ Say: "Alpha–Delta" + "Yes" • "Final Alpha" • "Repeat" / "Repeat Choices" / "Repeat All" • "Next" / "Perfect" • Tap = Cut & Speak'
+                        : '🎙️ Say: "Alpha–Delta" + "Yes" • "Final Alpha" • "Repeat" / "Repeat Choices" / "Repeat All" • "Next" • Tap = Cut & Speak';
+                } else if (S.touchMode === '1finger') {
                     gestureHintEl.textContent = isIntake
                         ? 'Tap A–D = Choice / Confirm / Next • Hold 0.6s (Correct) = ⭐ Perfect Lvl 4 • Swipe ← = Repeat Q • Swipe → = Repeat All'
                         : 'Tap A–D = Choice / Confirm / Next • Swipe ← = Repeat Q • Swipe → = Repeat All';
@@ -7439,33 +7869,44 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
             const statusEl = document.getElementById('ce-status-bar');
             if (statusEl) {
+                const voicePrefix = S.voiceErrorMsg
+                    ? `<span class="text-rose-300 font-black mr-1.5">⚠️ ${escapeHTML(S.voiceErrorMsg)}</span>`
+                    : (S.voiceEnabled
+                        ? (S.voicePaused
+                            ? `<span class="text-amber-300 font-black mr-1.5">🎙️ PAUSED (Tap to resume)</span>`
+                            : S.voiceListening
+                                ? `<span class="text-rose-300 font-black mr-1.5">🎙️ LISTENING…${S.voiceLastHeard ? ` <span class="text-slate-300 font-semibold">("${escapeHTML(S.voiceLastHeard)}")</span>` : ''}</span>`
+                                : (S.voiceLastHeard ? `<span class="text-emerald-300 font-bold mr-1.5">🎙️ "${escapeHTML(S.voiceLastHeard)}"</span>` : ''))
+                        : '');
                 if (S.phase === 'CALIBRATING') {
                     const held = Math.min(4, S.activeTouches.size);
-                    statusEl.innerHTML = `<span class="text-amber-300 font-black">🖐️ Place ALL 4 FINGERS on A, B, C, D (${held}/4 touching)</span> <span class="text-slate-400 hidden sm:inline">• Or tap 👆 1-Finger mode above</span>`;
+                    statusEl.innerHTML = voicePrefix + `<span class="text-amber-300 font-black">🖐️ Place ALL 4 FINGERS on A, B, C, D (${held}/4 touching)</span> <span class="text-slate-400 hidden sm:inline">• Or tap 👆 1-Finger mode above</span>`;
                 } else if (S.phase === 'READY_TO_START') {
-                    statusEl.innerHTML = S.touchMode === '1finger'
-                        ? `<span class="text-emerald-300 font-black">👆 1-FINGER READY!</span> <span class="text-slate-200">Tap anywhere to start Question 1 • Swipe ← Repeat Q • Swipe → Repeat All</span>`
-                        : `<span class="text-emerald-300 font-black">✅ 4 FINGERS LOCKED!</span> <span class="text-slate-200">Lift &amp; tap ANY 1 finger to start Question 1!</span>`;
+                    statusEl.innerHTML = voicePrefix + (S.voiceEnabled
+                        ? `<span class="text-emerald-300 font-black">🎙️ VOICE READY!</span> <span class="text-slate-200">Say <b>"Start"</b> or tap anywhere to begin Question 1</span>`
+                        : S.touchMode === '1finger'
+                            ? `<span class="text-emerald-300 font-black">👆 1-FINGER READY!</span> <span class="text-slate-200">Tap anywhere to start Question 1 • Swipe ← Repeat Q • Swipe → Repeat All</span>`
+                            : `<span class="text-emerald-300 font-black">✅ 4 FINGERS LOCKED!</span> <span class="text-slate-200">Lift &amp; tap ANY 1 finger to start Question 1!</span>`);
                 } else if (S.phase === 'READING_CARD') {
                     const stemSnippet = data && data.rawStem ? escapeHTML(data.rawStem.slice(0, 120)) + (data.rawStem.length > 120 ? '…' : '') : '';
                     const stageMsg = S.confirmStage === 2
-                        ? `<span class="text-amber-300 font-black">⚠️ FINAL ANSWER ${S.selectedSlot}? Tap ${S.selectedSlot} again to LOCK!</span>`
+                        ? `<span class="text-amber-300 font-black">⚠️ FINAL ANSWER ${S.selectedSlot}? ${S.voiceEnabled ? 'Say "Yes" or tap to LOCK!' : `Tap ${S.selectedSlot} again to LOCK!`}</span>`
                         : S.confirmStage === 1
                             ? `<span class="text-cyan-300 font-black">🔊 Selected ${S.selectedSlot} — Tap ${S.selectedSlot} again to confirm, or another column to switch</span>`
-                            : `<span class="text-indigo-300 font-bold">${S.isSpeaking ? '🔊 Reading...' : '🎧 Ready'}</span> <span class="text-slate-300">${stemSnippet}</span>`;
-                    statusEl.innerHTML = stageMsg;
+                            : `<span class="text-indigo-300 font-bold">${S.isSpeaking ? (S.voiceEnabled ? '🔊 Reading (Tap to cut & speak)…' : '🔊 Reading...') : '🎧 Ready'}</span> <span class="text-slate-300">${stemSnippet}</span>`;
+                    statusEl.innerHTML = voicePrefix + stageMsg;
                 } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
                     const r = S.lastResult;
                     if (r.isIntake && r.isCorrect) {
-                        statusEl.innerHTML = r.upgradedToPerfect
+                        statusEl.innerHTML = voicePrefix + (r.upgradedToPerfect
                             ? `<span class="text-amber-300 font-black">⭐ PERFECT (${r.correctLetter}) → Level 4 (+15d)!</span> <span class="text-slate-200">Advancing to next card…</span>`
-                            : `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level 1!</span> <span class="text-slate-200">${S.touchMode === '1finger' ? 'Tap anywhere = Level 1 &amp; Next • Hold 0.6s = ⭐ Perfect (Lvl 4)!' : 'Lift &amp; tap any finger for next question'}</span>`;
+                            : `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level 1!</span> <span class="text-slate-200">${S.voiceEnabled ? 'Say "Next" (Lvl 1) or "Perfect" (Lvl 4)!' : S.touchMode === '1finger' ? 'Tap anywhere = Level 1 &amp; Next • Hold 0.6s = ⭐ Perfect (Lvl 4)!' : 'Lift &amp; tap any finger for next question'}</span>`);
                     } else if (r.isIntake && !r.isCorrect) {
-                        statusEl.innerHTML = `<span class="text-rose-300 font-black">❌ WRONG → Saved to Level 1 (+1d) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">${S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`;
+                        statusEl.innerHTML = voicePrefix + `<span class="text-rose-300 font-black">❌ WRONG → Saved to Level 1 (+1d) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">${S.voiceEnabled ? 'Say "Next" • "Repeat" = Repeat answer' : S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`;
                     } else {
-                        statusEl.innerHTML = r.isCorrect
-                            ? `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level ${r.newLevel}!</span> <span class="text-slate-200">${S.touchMode === '1finger' ? 'Tap anywhere for next question' : 'Lift &amp; tap any finger for next question'}</span>`
-                            : `<span class="text-rose-300 font-black">❌ WRONG (Back to Level 1) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">${S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`;
+                        statusEl.innerHTML = voicePrefix + (r.isCorrect
+                            ? `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level ${r.newLevel}!</span> <span class="text-slate-200">${S.voiceEnabled ? 'Say "Next" or tap for next question' : S.touchMode === '1finger' ? 'Tap anywhere for next question' : 'Lift &amp; tap any finger for next question'}</span>`
+                            : `<span class="text-rose-300 font-black">❌ WRONG (Back to Level 1) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">${S.voiceEnabled ? 'Say "Next" • "Repeat" = Repeat answer' : S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`);
                     }
                 } else if (S.phase === 'SESSION_DONE') {
                     statusEl.innerHTML = isIntake
@@ -7474,6 +7915,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 }
             }
 
+            const natoLabels = { A: 'ALPHA', B: 'BRAVO', C: 'CHARLIE', D: 'DELTA' };
             const heldSlots = new Set([...S.activeTouches.values()].map(v => v.slot));
             CLOSE_EYE_SLOTS.forEach(slot => {
                 const col = document.getElementById(`ce-col-${slot}`);
@@ -7481,9 +7923,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 const isHeld = heldSlots.has(slot);
                 const opt = data && data.options ? data.options.find(o => o.displayLetter === slot) : null;
                 let borderStyle = 'border-slate-800 bg-slate-900';
-                let badgeText = S.touchMode === '4finger'
-                    ? (isHeld ? '● FINGER DOWN' : '○ REST FINGER')
-                    : (S.phase === 'READY_TO_START' ? '👆 TAP TO START' : 'TAP TO SELECT');
+                let badgeText = S.voiceEnabled
+                    ? (S.phase === 'READY_TO_START' ? '🎙️ SAY "START"' : `🎙️ "${natoLabels[slot]}"`)
+                    : S.touchMode === '4finger'
+                        ? (isHeld ? '● FINGER DOWN' : '○ REST FINGER')
+                        : (S.phase === 'READY_TO_START' ? '👆 TAP TO START' : 'TAP TO SELECT');
                 let badgeCls = isHeld ? 'text-blue-400' : (S.phase === 'READY_TO_START' && S.touchMode === '1finger' ? 'text-emerald-300' : 'text-slate-500');
 
                 if (S.phase === 'CALIBRATING' || S.phase === 'READY_TO_START') {
@@ -7595,6 +8039,21 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             handleCloseEyeTwoFingerTap();
         };
 
+        window.triggerCloseEyeRepeatChoices = (e) => {
+            if (e) e.stopPropagation();
+            if (!closeEyeState.active) return;
+            if (closeEyeState.phase === 'READING_CARD') {
+                closeEyeState.selectedSlot = null;
+                closeEyeState.confirmStage = 0;
+                playCloseEyeTone('repeat');
+                safeHaptic([20, 25, 20]);
+                updateCloseEyeDOM();
+                speakCloseEyeChoicesOnly('Repeating choices.');
+            } else if (closeEyeState.phase === 'RESULT_FEEDBACK') {
+                handleCloseEyeTwoFingerTap();
+            }
+        };
+
         window.triggerCloseEyeRepeatAll = (e) => {
             if (e) e.stopPropagation();
             handleCloseEyeFullRepeat(false);
@@ -7655,6 +8114,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             closeEyeState.cardsDoneCount = 0;
             closeEyeState.cardsCorrectCount = 0;
             closeEyeState.cardsPerfectCount = 0;
+            stopCloseEyeVoiceRecognition();
+            closeEyeState.voiceSupported = Boolean(getCloseEyeSpeechRecCtor());
+            closeEyeState.voiceEnabled = false;
+            closeEyeState.voiceListening = false;
+            closeEyeState.voicePaused = false;
+            closeEyeState.voiceSilenceCount = 0;
+            closeEyeState.voiceLastHeard = '';
+            closeEyeState.voiceErrorMsg = '';
 
             // Request Screen Wake Lock so screen stays awake while eyes are closed
             if (navigator.wakeLock && navigator.wakeLock.request) {
@@ -7691,12 +8158,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         <span class="font-black text-indigo-400 flex items-center gap-1.5 shrink-0"><i class="ph-fill ph-eye-closed text-base"></i> Close-Eye</span>
                         <span id="ce-counter" class="font-mono font-bold text-slate-300 truncate"></span>
                     </div>
-                    <div class="flex items-center gap-1.5 shrink-0">
+                    <div class="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                         <button type="button" id="ce-tts-badge" onclick="window.regenerateCloseEyeTts(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 font-bold text-[10px]" title="Verified TTS script status — tap to re-generate AI TTS script for this card">⚡ Clean TTS</button>
+                        <button type="button" id="ce-voice-btn" onclick="window.toggleCloseEyeVoiceMode(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 font-bold text-[11px]" title="Hands-Free Voice Commands (Alpha/Bravo/Charlie/Delta, Yes, Final, Repeat, Repeat Choices, Repeat All)">🎙️ Voice</button>
                         <button type="button" id="ce-mode-btn" onclick="window.toggleCloseEyeTouchMode(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]"></button>
                         <button type="button" id="ce-lang-btn" onclick="window.toggleCloseEyeLanguage(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]"></button>
                         <button type="button" id="ce-rate-btn" onclick="window.cycleCloseEyeRate(event)" class="px-2 py-1 rounded-lg bg-slate-800 text-cyan-300 border border-slate-700 font-mono font-bold text-[11px]"></button>
                         <button type="button" onclick="window.triggerCloseEyeRepeatQuestion(event)" class="hidden sm:inline-flex px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]" title="Repeat Question Only (Swipe ←, ArrowLeft, or R)">🔁 Q</button>
+                        <button type="button" onclick="window.triggerCloseEyeRepeatChoices(event)" class="hidden sm:inline-flex px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]" title="Repeat Choices Only (Voice: 'Repeat Choices')">🔁 A-D</button>
                         <button type="button" onclick="window.triggerCloseEyeRepeatAll(event)" class="hidden sm:inline-flex px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 font-bold text-[11px]" title="Repeat Question + Choices (Swipe →, ArrowRight, or F)">🔁 All</button>
                         <button type="button" onclick="window.exitCloseEyeMode(false)" class="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-black text-[11px]">✕ Exit</button>
                     </div>
@@ -7741,6 +8210,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 if (e.code === 'KeyC' || e.code === 'Digit3') { e.preventDefault(); handleCloseEyeSlotTap('C'); return; }
                 if (e.code === 'KeyD' || e.code === 'Digit4') { e.preventDefault(); handleCloseEyeSlotTap('D'); return; }
                 if (e.code === 'KeyP') { e.preventDefault(); upgradeLastCloseEyeIntakeToPerfect(); return; }
+                if (e.code === 'KeyV') { e.preventDefault(); window.toggleCloseEyeVoiceMode(); return; }
                 if (e.code === 'KeyR' || e.code === 'ArrowLeft') { e.preventDefault(); handleCloseEyeTwoFingerTap(); return; }
                 if (e.code === 'KeyF' || e.code === 'ArrowRight') { e.preventDefault(); handleCloseEyeFullRepeat(false); return; }
                 if (e.code === 'Space' || e.code === 'Enter') {
@@ -7777,6 +8247,10 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             if (!closeEyeState.active) return;
             closeEyeState.cardLoadRun++;
             stopCloseEyeSpeech();
+            stopCloseEyeVoiceRecognition();
+            closeEyeState.voiceEnabled = false;
+            closeEyeState.voicePaused = false;
+            closeEyeState.voiceListening = false;
             clearCloseEyeSingleTouchHold();
             if (closeEyeState.autoAdvanceTimer) {
                 clearTimeout(closeEyeState.autoAdvanceTimer);
