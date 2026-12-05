@@ -6460,6 +6460,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             voicePaused: false,
             voiceRecognition: null,
             voiceRestartTimer: null,
+            voiceInterimTimer: null,
             voiceSilenceCount: 0,
             voiceLastHeard: '',
             voiceErrorMsg: '',
@@ -6540,6 +6541,10 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 clearTimeout(closeEyeState.voiceRestartTimer);
                 closeEyeState.voiceRestartTimer = null;
             }
+            if (closeEyeState.voiceInterimTimer) {
+                clearTimeout(closeEyeState.voiceInterimTimer);
+                closeEyeState.voiceInterimTimer = null;
+            }
             closeEyeState.voiceListening = false;
             const rec = closeEyeState.voiceRecognition;
             closeEyeState.voiceRecognition = null;
@@ -6595,8 +6600,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 if (slot) return { type: 'select_slot', slot };
             }
 
-            // 4. Confirm / Yes
-            if (/\b(?:yes|yeah|yep|confirm|final)\b/.test(t)) return { type: 'yes' };
+            // 4. Confirm / Yes (keep bare "final" separate so "Final Charlie" never cuts off early on interim!)
+            if (/\b(?:yes|yeah|yep|confirm)\b/.test(t)) return { type: 'yes' };
+            if (/\bfinal\b/.test(t)) return { type: 'yes_final_only' };
 
             // 5. Perfect (New Intake Correct -> Level 4)
             if (/\b(?:perfect|level\s*4|level\s*four)\b/.test(t)) return { type: 'perfect' };
@@ -6694,7 +6700,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     lockCloseEyeAnswer(cmd.slot, data, opt);
                     return true;
                 }
-                if (cmd.type === 'yes') {
+                if (cmd.type === 'yes' || cmd.type === 'yes_final_only') {
                     if (S.selectedSlot) {
                         const data = getCloseEyeCurrentCardSpokenData();
                         const opt = data && data.options ? data.options.find(o => o.displayLetter === S.selectedSlot) : null;
@@ -6703,7 +6709,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             lockCloseEyeAnswer(S.selectedSlot, data, opt);
                             return true;
                         }
-                    } else {
+                    } else if (cmd.type === 'yes') {
                         playCloseEyeTone('tap_choice');
                         speakCloseEye(['Say Alpha, Bravo, Charlie, or Delta first.']);
                         return true;
@@ -6742,6 +6748,32 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             return false;
         }
 
+        function getCloseEyeVoiceInterimDelayMs(cmd) {
+            const S = closeEyeState;
+            if (!cmd) return -1;
+            if (cmd.type === 'pause') return 0;
+            if (S.phase === 'CALIBRATING' || S.phase === 'READY_TO_START') {
+                return (cmd.type === 'start' || cmd.type === 'yes' || cmd.type === 'next') ? 0 : -1;
+            }
+            if (S.phase === 'READING_CARD') {
+                // Complete unambiguous commands -> INSTANT 0ms even under running water / fan noise!
+                if (cmd.type === 'final_slot' || cmd.type === 'repeat_all' || cmd.type === 'repeat_choices') return 0;
+                if (cmd.type === 'yes' && S.selectedSlot) return 0;
+                if (cmd.type === 'yes_final_only' && S.selectedSlot) return 550;
+                // Short non-resetting window so bare "Charlie" / "Repeat" fire in ~0.4s without waiting for silence!
+                if (cmd.type === 'select_slot') return 380;
+                if (cmd.type === 'repeat_question') return 520;
+                return -1;
+            }
+            if (S.phase === 'RESULT_FEEDBACK') {
+                if (cmd.type === 'next' || cmd.type === 'perfect' || cmd.type === 'yes' || cmd.type === 'start') return 0;
+                if (cmd.type === 'repeat_question' || cmd.type === 'repeat_all' || cmd.type === 'repeat_choices') return 0;
+                return -1;
+            }
+            if (S.phase === 'SESSION_DONE') return 0;
+            return -1;
+        }
+
         function startCloseEyeVoiceRecognition(playChime = false) {
             const S = closeEyeState;
             if (!S.active || !S.voiceEnabled || S.voicePaused || S.isSpeaking || S.phase === 'SESSION_DONE') return;
@@ -6756,6 +6788,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             stopCloseEyeVoiceRecognition();
 
             let handledThisCycle = false;
+            let pendingInterimKey = '';
+            const clearPendingInterim = () => {
+                if (S.voiceInterimTimer) {
+                    clearTimeout(S.voiceInterimTimer);
+                    S.voiceInterimTimer = null;
+                }
+                pendingInterimKey = '';
+            };
+
             try {
                 const rec = new RecCtor();
                 rec.lang = 'en-US';
@@ -6774,29 +6815,87 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
                 rec.onresult = (event) => {
                     if (!S.active || S.voiceRecognition !== rec || handledThisCycle) return;
-                    let latestText = '';
-                    for (let i = event.resultIndex; i < event.results.length; i++) {
+
+                    // Combine full turn transcript so split segments ("final" + "charlie") stitch together cleanly!
+                    let combinedText = '';
+                    let anyFinal = false;
+                    const candidateTexts = [];
+
+                    for (let i = 0; i < event.results.length; i++) {
                         const res = event.results[i];
                         if (!res || !res[0]) continue;
-                        latestText = res[0].transcript || '';
-                        if (res.isFinal) {
-                            for (let a = 0; a < res.length; a++) {
-                                const altTxt = res[a] && res[a].transcript ? res[a].transcript : '';
-                                const cmd = parseCloseEyeVoiceCommand(altTxt);
-                                if (cmd) {
-                                    handledThisCycle = true;
-                                    executeCloseEyeVoiceCommand(cmd, altTxt);
-                                    return;
-                                }
-                            }
-                            if (latestText.trim()) {
-                                S.voiceLastHeard = latestText.trim().slice(0, 48);
-                                updateCloseEyeDOM();
-                            }
-                        } else if (latestText.trim()) {
-                            // Live preview while user is still speaking
-                            S.voiceLastHeard = `${latestText.trim().slice(0, 42)}…`;
+                        const t0 = String(res[0].transcript || '').trim();
+                        if (t0) combinedText = combinedText ? `${combinedText} ${t0}` : t0;
+                        if (res.isFinal) anyFinal = true;
+                    }
+                    if (combinedText) candidateTexts.push(combinedText);
+
+                    for (let i = event.resultIndex; i < event.results.length; i++) {
+                        const res = event.results[i];
+                        if (!res) continue;
+                        for (let a = 0; a < res.length; a++) {
+                            const alt = res[a] && res[a].transcript ? String(res[a].transcript).trim() : '';
+                            if (alt && !candidateTexts.includes(alt)) candidateTexts.push(alt);
+                        }
+                    }
+
+                    // Pick the strongest parsed command across combined transcript & alternatives
+                    let matchedCmd = null;
+                    let matchedTxt = '';
+                    for (const txt of candidateTexts) {
+                        const parsed = parseCloseEyeVoiceCommand(txt);
+                        if (parsed) {
+                            matchedCmd = parsed;
+                            matchedTxt = txt;
+                            break;
+                        }
+                    }
+
+                    // 1. If final result arrived -> execute immediately!
+                    if (anyFinal) {
+                        clearPendingInterim();
+                        if (matchedCmd) {
+                            handledThisCycle = true;
+                            executeCloseEyeVoiceCommand(matchedCmd, matchedTxt);
+                            return;
+                        }
+                        if (combinedText) {
+                            S.voiceLastHeard = combinedText.slice(0, 48);
                             updateCloseEyeDOM();
+                        }
+                        return;
+                    }
+
+                    // 2. INTERIM result (solves running water / fan / background noise where isFinal stalls for 5-10s!)
+                    if (combinedText) {
+                        S.voiceLastHeard = `${combinedText.slice(0, 42)}…`;
+                        updateCloseEyeDOM();
+                    }
+                    if (matchedCmd) {
+                        const delayMs = getCloseEyeVoiceInterimDelayMs(matchedCmd);
+                        if (delayMs === 0) {
+                            // Unambiguous complete command -> FIRE IMMEDIATELY without waiting for silence!
+                            clearPendingInterim();
+                            handledThisCycle = true;
+                            executeCloseEyeVoiceCommand(matchedCmd, matchedTxt);
+                            return;
+                        }
+                        if (delayMs > 0) {
+                            const cmdKey = `${matchedCmd.type}:${matchedCmd.slot || ''}`;
+                            // CRITICAL: Only start/reset timer if command CHANGED! Same command repeating under water noise NEVER resets countdown!
+                            if (pendingInterimKey !== cmdKey) {
+                                clearPendingInterim();
+                                pendingInterimKey = cmdKey;
+                                const snapCmd = matchedCmd;
+                                const snapTxt = matchedTxt;
+                                S.voiceInterimTimer = setTimeout(() => {
+                                    S.voiceInterimTimer = null;
+                                    pendingInterimKey = '';
+                                    if (!S.active || S.voiceRecognition !== rec || handledThisCycle) return;
+                                    handledThisCycle = true;
+                                    executeCloseEyeVoiceCommand(snapCmd, snapTxt);
+                                }, delayMs);
+                            }
                         }
                     }
                 };
