@@ -5331,14 +5331,45 @@
             renderApp();
         };
 
+        window.openManualNotesEditor = (termId, event) => {
+            if (event) event.stopPropagation();
+            const term = state.terms.find(t => t.id === termId);
+            if (!term) return;
+            state.showKeywordsExp = true;
+            state.isEditingExplanation = true;
+            if (!Array.isArray(term.keywords) || term.keywords.length === 0) {
+                const { stem } = parseQuestionAndChoices(term.question);
+                updateTerm(termId, { keywords: extractFallbackKeywords(stem) });
+            }
+            renderApp();
+            setTimeout(() => {
+                const ta = document.getElementById(`exp-manual-textarea-${termId}`);
+                if (ta) ta.focus();
+            }, 30);
+        };
+
+        window.handleManualKeywordsAutoSave = (termId, rawText) => {
+            const sep = String(rawText || '').includes('|') ? '|' : ',';
+            const kwList = String(rawText || '')
+                .split(sep)
+                .map(k => k.trim())
+                .filter(Boolean)
+                .slice(0, 6);
+            updateTerm(termId, { keywords: kwList });
+            const badge = document.getElementById(`exp-autosave-${termId}`);
+            if (badge) {
+                badge.textContent = '✓ Auto-saved';
+                badge.classList.remove('opacity-0');
+            }
+        };
+
         window.triggerKeywordsAndExplanation = (termId) => {
             const term = state.terms.find(t => t.id === termId);
             if (!term) return;
             state.showKeywordsExp = true;
             state.isEditingExplanation = false;
-            const hasCachedKeywords = Array.isArray(term.keywords) && term.keywords.length > 0;
             const hasCachedExp = Boolean(term.explanation && String(term.explanation).trim());
-            if (hasCachedKeywords && hasCachedExp) {
+            if (hasCachedExp) {
                 renderApp();
                 return;
             }
@@ -14605,11 +14636,25 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 <span class="text-[10px] font-black text-purple-700 uppercase tracking-widest flex items-center gap-1"><i class="ph-fill ph-sparkle"></i> Author's Notes</span>
                                 <div class="text-sm font-medium text-purple-950 leading-relaxed break-words">${renderFormattedNotesHtml(currentCard.explanation)}</div>
                             </div>
-                            ` : '') : (!state.showKeywordsExp ? `
-                            <button type="button" onclick="window.triggerKeywordsAndExplanation('${currentCard.id}')" class="w-full py-3 px-4 bg-purple-100 hover:bg-purple-200 text-purple-800 rounded-2xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 border border-purple-200 shadow-sm">
-                                <i class="ph-fill ph-highlighter-circle text-lg"></i> Show Keywords & Explanation
-                            </button>
-                            ` : currentCard.isGeneratingAI ? `
+                            ` : '') : (!state.showKeywordsExp ? (Boolean(currentCard.explanation && String(currentCard.explanation).trim()) ? `
+                            <div class="flex items-center gap-2">
+                                <button type="button" onclick="window.triggerKeywordsAndExplanation('${currentCard.id}')" class="flex-1 py-3 px-4 bg-purple-100 hover:bg-purple-200 text-purple-800 rounded-2xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 border border-purple-200 shadow-sm">
+                                    <i class="ph-fill ph-highlighter-circle text-lg"></i> Show Saved Notes &amp; Keywords
+                                </button>
+                                <button type="button" onclick="window.openManualNotesEditor('${currentCard.id}', event)" class="py-3 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-bold text-sm flex items-center justify-center gap-1.5 transition-all active:scale-95 border border-slate-200 shadow-sm shrink-0" title="Edit saved notes & keywords manually">
+                                    <i class="ph-bold ph-pencil-simple text-base"></i> Edit
+                                </button>
+                            </div>
+                            ` : `
+                            <div class="grid grid-cols-2 gap-2">
+                                <button type="button" onclick="window.triggerKeywordsAndExplanation('${currentCard.id}')" class="py-3 px-3 bg-purple-100 hover:bg-purple-200 text-purple-800 rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition-all active:scale-95 border border-purple-200 shadow-sm" title="Auto-generate Keywords & PDF-format Explanation using AI">
+                                    <i class="ph-fill ph-sparkle text-base sm:text-lg"></i> Auto AI Notes
+                                </button>
+                                <button type="button" onclick="window.openManualNotesEditor('${currentCard.id}', event)" class="py-3 px-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition-all active:scale-95 border border-slate-200 shadow-sm" title="Type or paste your own notes & keywords instantly (0 waiting!)">
+                                    <i class="ph-bold ph-note-pencil text-base sm:text-lg"></i> Manual Notes
+                                </button>
+                            </div>
+                            `) : currentCard.isGeneratingAI ? `
                             <div class="p-4 bg-slate-100 rounded-2xl flex items-center justify-center gap-2 animate-pulse text-slate-600 font-bold text-sm border border-slate-200">
                                 <i class="ph-bold ph-spinner-gap animate-spin text-xl text-purple-600"></i> Identifying keywords & generating explanation...
                             </div>
@@ -14656,12 +14701,26 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 </div>
 
                                 ${state.isEditingExplanation ? `
-                                <textarea
-                                    rows="5"
-                                    placeholder="Add or edit your explanation, notes, mnemonics, or LaTeX ($...$) here (auto-saves)..."
-                                    oninput="window.handleExplanationAutoSave('${currentCard.id}', this.value)"
-                                    class="w-full p-2.5 text-sm font-medium text-purple-950 bg-white border border-purple-300 rounded-xl focus:ring-2 focus:ring-purple-400 outline-none resize-y leading-relaxed font-mono"
-                                >${escapeHTML(normalizeLatexText(currentCard.explanation || ''))}</textarea>
+                                <div class="space-y-2">
+                                    <div>
+                                        <label class="text-[10px] font-black uppercase tracking-wider text-purple-700 block mb-1">Underlined Keywords sa Tanong (optional, paghiwalayin ng | o comma):</label>
+                                        <input
+                                            id="kw-manual-input-${currentCard.id}"
+                                            type="text"
+                                            value="${escapeHTML(Array.isArray(currentCard.keywords) ? currentCard.keywords.join(' | ') : '')}"
+                                            placeholder="e.g., thermal expansion valve | inoperative | iceboxes"
+                                            oninput="window.handleManualKeywordsAutoSave('${currentCard.id}', this.value)"
+                                            class="w-full px-2.5 py-2 text-xs font-bold text-purple-950 bg-white border border-purple-200 rounded-xl focus:ring-2 focus:ring-purple-400 outline-none"
+                                        />
+                                    </div>
+                                    <textarea
+                                        id="exp-manual-textarea-${currentCard.id}"
+                                        rows="6"
+                                        placeholder="I-type o i-paste dito ang sariling notes/explanation mo (supports **bold**, *italic*, bullets -, (Tama), at LaTeX $...$) — auto-saved!"
+                                        oninput="window.handleExplanationAutoSave('${currentCard.id}', this.value)"
+                                        class="w-full p-2.5 text-sm font-medium text-purple-950 bg-white border border-purple-300 rounded-xl focus:ring-2 focus:ring-purple-400 outline-none resize-y leading-relaxed font-mono"
+                                    >${escapeHTML(normalizeLatexText(currentCard.explanation || ''))}</textarea>
+                                </div>
                                 ` : `
                                 <div class="w-full p-3.5 text-sm font-medium text-purple-950 bg-white/95 border border-purple-200 rounded-xl leading-relaxed break-words overflow-x-auto max-h-[28rem] overflow-y-auto custom-scrollbar">
                                     ${renderFormattedNotesHtml(currentCard.explanation || '')}
