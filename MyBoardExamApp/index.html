@@ -473,7 +473,8 @@
             parkingLotFilter: false, // View/filter Parking Lot cards
             erroneousFilter: false, // View/filter Erroneous Tracker cards
             geminiApiKey: '', // Synced per-account via Firebase Vault & localStorage (never hardcoded in GitHub)
-            geminiModel: 'auto', // Active AI model ('auto' discovers & locks onto 500 RPD Flash-Lite / 14.4k RPD Gemma)
+            geminiModel: 'auto', // General AI model (TTS / Taglish) — 'auto' discovers 500 RPD Flash-Lite / 14.4k RPD Gemma
+            keywordAiModel: 'gemini-4-hydrogen:low', // Dedicated model for Keywords & Explanation (Hydrogen Low / Neon Low / Auto)
             showApiKeyModal: false,
             forecastMode: 'actual', 
             forecastQuota: 50,
@@ -952,6 +953,10 @@
             } else {
                 state.geminiModel = 'auto';
             }
+            const savedKwModel = localStorage.getItem('elementVaultKeywordAiModel');
+            if (savedKwModel) {
+                state.keywordAiModel = savedKwModel;
+            }
             if (savedSimForecast) {
                 state.simulatedForecastData = JSON.parse(savedSimForecast);
                 state.simulatedForecastData.forEach(d => d.date = new Date(d.date)); // Revive date objects
@@ -991,6 +996,9 @@
             }
             if (state.geminiModel) {
                 safeLocalStorageSet('elementVaultGeminiModel', state.geminiModel);
+            }
+            if (state.keywordAiModel) {
+                safeLocalStorageSet('elementVaultKeywordAiModel', state.keywordAiModel);
             }
             if (state.playerProfile) {
                 safeLocalStorageSet('elementVaultPlayerProfile', JSON.stringify(state.playerProfile));
@@ -1457,6 +1465,10 @@
                         state.geminiModel = 'auto';
                         safeLocalStorageSet('elementVaultGeminiModel', 'auto');
                     }
+                    if (data.keywordAiModel) {
+                        state.keywordAiModel = data.keywordAiModel;
+                        safeLocalStorageSet('elementVaultKeywordAiModel', state.keywordAiModel);
+                    }
                     
                     ensureValidActiveFolder();
                     safeLocalStorageSet('elementVaultFolders', JSON.stringify(state.folders));
@@ -1557,7 +1569,8 @@
                         isOwnerUnlocked: Boolean(state.isOwnerUnlocked),
                         defaultTheme: state.defaultTheme || 'light',
                         geminiApiKey: state.geminiApiKey || '',
-                        geminiModel: state.geminiModel || 'auto'
+                        geminiModel: state.geminiModel || 'auto',
+                        keywordAiModel: state.keywordAiModel || 'gemini-4-hydrogen:low'
                     });
 
                     const writeSharded = async (chunkList) => {
@@ -1693,16 +1706,37 @@
         window.addEventListener('pagehide', flushPendingCloudSaveOnExit);
 
         const AVAILABLE_GEMINI_MODELS = [
-            { id: 'auto', label: '⚡ Auto Best Quota (500 RPD Flash-Lite / 14.4K RPD Gemma 3)' },
-            { id: 'gemini-3.1-flash-lite-preview', label: '🔥 Gemini 3.1 / 3.5 Flash Lite (500 RPD Limit)' },
-            { id: 'gemini-2.5-flash-lite', label: '🔥 Gemini 2.5 Flash Lite (500 RPD Limit)' },
-            { id: 'gemma-3-27b-it', label: '💎 Gemma 3 27B IT (14,400 RPD Free sa Google Key!)' },
-            { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Standard)' },
-            { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
-            { id: 'gemini-3-flash-preview', label: '⚠️ Gemini 3 Flash (20 RPD limit lang sa Free Tier!)' },
-            { id: 'llama-3.3-70b-versatile', label: 'Groq: Llama 3.3 70B (14,400 RPD Free w/ gsk_ key)' },
-            { id: 'llama-3.1-8b-instant', label: 'Groq: Llama 3.1 8B Instant (Ultra Fast w/ gsk_ key)' }
+            { id: 'auto', label: '⚡ Auto Best Quota (500 RPD Flash-Lite / 14.4K RPD Gemma 3)', shortLabel: '⚡ Auto-Rotate' },
+            { id: 'gemini-4-hydrogen:low', label: '⚡ Gemini 4 Hydrogen (Low Thinking — Fast & Smart!)', shortLabel: '⚡ Hydrogen (Low)' },
+            { id: 'gemini-4-neon:low', label: '🧠 Gemini 4 Neon (Low Thinking — Deep Board Tutor!)', shortLabel: '🧠 Neon (Low)' },
+            { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Default High Thinking)', shortLabel: 'Hydrogen (High)' },
+            { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Default High Thinking)', shortLabel: 'Neon (High)' },
+            { id: 'gemini-3.1-flash-lite-preview', label: '🔥 Gemini 3.1 / 3.5 Flash Lite (500 RPD Limit)', shortLabel: '🔥 Flash Lite 3.1' },
+            { id: 'gemini-2.5-flash-lite', label: '🔥 Gemini 2.5 Flash Lite (500 RPD Limit)', shortLabel: '🔥 Flash Lite 2.5' },
+            { id: 'gemma-3-27b-it', label: '💎 Gemma 3 27B IT (14,400 RPD Free sa Google Key!)', shortLabel: '💎 Gemma 3 27B' },
+            { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Standard)', shortLabel: 'Gemini 2.5 Flash' },
+            { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash', shortLabel: 'Gemini 2.0 Flash' },
+            { id: 'gemini-3-flash-preview', label: '⚠️ Gemini 3 Flash (20 RPD limit lang sa Free Tier!)', shortLabel: 'Gemini 3 Flash' },
+            { id: 'llama-3.3-70b-versatile', label: 'Groq: Llama 3.3 70B (14,400 RPD Free w/ gsk_ key)', shortLabel: 'Groq Llama 70B' },
+            { id: 'llama-3.1-8b-instant', label: 'Groq: Llama 3.1 8B Instant (Ultra Fast w/ gsk_ key)', shortLabel: 'Groq Llama 8B' }
         ];
+
+        function parseGeminiModelSpec(spec) {
+            const raw = String(spec || 'auto').trim();
+            const m = raw.match(/^([^:]+):(low|medium|high|xhigh)$/i);
+            if (m) {
+                return { spec: `${m[1]}:${m[2].toLowerCase()}`, apiModel: m[1], thinkingLevel: m[2].toLowerCase() };
+            }
+            return { spec: raw, apiModel: raw, thinkingLevel: null };
+        }
+
+        function getGeminiModelShortLabel(specId) {
+            const found = AVAILABLE_GEMINI_MODELS.find(m => m.id === specId);
+            if (found) return found.shortLabel || found.id;
+            return specId === 'auto' ? '⚡ Auto-Rotate' : String(specId || 'auto');
+        }
+
+        let lastUsedAiModelSpec = '';
 
         const discoveredModelsByKey = {};
         const workingModelByKey = {};
@@ -1717,6 +1751,9 @@
             if (/tts|image|imagen|veo|embedding|aqa|audio|robotics|computer-use|learnlm|thinking|2\.0-flash-exp|2\.0-flash-lite-preview|1\.5/i.test(id)) {
                 return -9999;
             }
+            // Gemini 4 Hydrogen & Neon
+            if (/gemini-4-hydrogen/i.test(id)) return 985;
+            if (/gemini-4-neon/i.test(id)) return 965;
             // Gemini 3 Flash has only 20 RPD on free tier -> keep as absolute last resort
             if (/gemini-3-flash/i.test(id) && !/lite/i.test(combined)) {
                 return 10;
@@ -1833,19 +1870,33 @@
             state.geminiModel = newModel;
             localStorage.setItem('elementVaultGeminiModel', newModel);
             saveData();
-            showToast(`AI Model switched to: ${newModel}`);
+            showToast(`AI Model switched to: ${getGeminiModelShortLabel(newModel)}`);
+            renderApp();
+        };
+
+        window.changeKeywordAiModel = (newModel, event) => {
+            if (event) event.stopPropagation();
+            if (!newModel) return;
+            state.keywordAiModel = newModel;
+            localStorage.setItem('elementVaultKeywordAiModel', newModel);
+            saveData();
+            showToast(`Keyword Explanation Model: ${getGeminiModelShortLabel(newModel)}`);
             renderApp();
         };
 
         window.saveGeminiApiKey = () => {
             const input = document.getElementById('gemini-api-key-input');
             const modelSelect = document.getElementById('gemini-model-select');
+            const kwModelSelect = document.getElementById('keyword-model-select');
             const val = input ? input.value.trim() : '';
             const modelVal = modelSelect ? modelSelect.value : (state.geminiModel || 'auto');
+            const kwModelVal = kwModelSelect ? kwModelSelect.value : (state.keywordAiModel || 'gemini-4-hydrogen:low');
             state.geminiApiKey = val;
             state.geminiModel = modelVal;
+            state.keywordAiModel = kwModelVal;
             localStorage.setItem('elementVaultGeminiKey', val);
             localStorage.setItem('elementVaultGeminiModel', modelVal);
+            localStorage.setItem('elementVaultKeywordAiModel', kwModelVal);
 
             // Save TTS Voice settings (stored locally on device — zero impact on cards/backup schema)
             const ttsEngineEl = document.getElementById('tts-engine-select');
@@ -1881,7 +1932,7 @@
 
         let currentKeyIndex = 0;
 
-        async function callGeminiAPI(systemPrompt, userQuery, silent = false) {
+        async function callGeminiAPI(systemPrompt, userQuery, silent = false, opts = {}) {
             const rawKeys = (state.geminiApiKey || '').trim();
             if (!rawKeys) return null;
 
@@ -1890,6 +1941,8 @@
             if (keyList.length === 0) return null;
 
             const combinedPrompt = `${systemPrompt}\n\n${userQuery}`;
+            const overrideSpec = (opts && opts.modelOverride && opts.modelOverride !== 'inherit') ? String(opts.modelOverride) : '';
+            const effectiveChosen = overrideSpec || (state.geminiModel || 'auto');
             let lastErrorMsg = '';
 
             for (let kOffset = 0; kOffset < keyList.length; kOffset++) {
@@ -1898,8 +1951,8 @@
 
                 // 1. If it's a Groq API Key (starts with gsk_) -> 14,400 requests/day free tier!
                 if (activeKey.startsWith('gsk_')) {
-                    const groqModels = (state.geminiModel && state.geminiModel.startsWith('llama-'))
-                        ? [state.geminiModel, 'llama-3.1-8b-instant']
+                    const groqModels = (effectiveChosen && effectiveChosen.startsWith('llama-'))
+                        ? [effectiveChosen, 'llama-3.1-8b-instant']
                         : ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
                     for (const gModel of groqModels) {
                         try {
@@ -1923,6 +1976,7 @@
                                 const text = data.choices?.[0]?.message?.content || '';
                                 if (text) {
                                     currentKeyIndex = idx;
+                                    lastUsedAiModelSpec = gModel;
                                     return text;
                                 }
                             } else {
@@ -1945,79 +1999,102 @@
                 let candidatePool = [];
 
                 if (discovered && discovered.length > 0) {
-                    // Use ONLY verified model IDs that actually exist on Google's server for this key (prevents 404 NotFound!)
                     candidatePool = discovered.map(m => m.id).filter(id => !deadSet.has(id));
                 } else {
                     candidatePool = [
+                        'gemini-4-hydrogen:low',
                         'gemini-2.5-flash-lite',
                         'gemini-3.1-flash-lite-preview',
                         'gemma-3-27b-it',
                         'gemini-2.5-flash',
                         'gemini-2.0-flash'
-                    ].filter(id => !deadSet.has(id));
+                    ].filter(spec => !deadSet.has(parseGeminiModelSpec(spec).apiModel));
                 }
 
                 let modelsToTry = [];
-                const chosen = state.geminiModel || 'auto';
+                const chosenParsed = parseGeminiModelSpec(effectiveChosen);
 
-                // Priority 1: If user chose a specific model and it's not dead, match it against discovered models first
-                if (chosen !== 'auto' && !chosen.startsWith('llama-') && !deadSet.has(chosen)) {
-                    if (discovered && discovered.length > 0) {
-                        const exactMatch = discovered.find(m => m.id === chosen);
-                        const fuzzyLiteMatch = (!exactMatch && /lite/i.test(chosen))
+                // Priority 1: User-selected model (supports Gemini 4 Hydrogen/Neon with :low thinkingLevel!)
+                if (effectiveChosen !== 'auto' && !effectiveChosen.startsWith('llama-') && !deadSet.has(chosenParsed.apiModel)) {
+                    if (/^gemini-4-/i.test(chosenParsed.apiModel)) {
+                        // Always try requested Gemini 4 model + thinkingLevel directly (even if /models list was cached earlier!)
+                        modelsToTry.push(chosenParsed.spec);
+                        // Smart fallback: if Neon Low fails/exhausts quota, try Hydrogen Low next before falling back to Flash-Lite!
+                        if (/neon/i.test(chosenParsed.apiModel) && !deadSet.has('gemini-4-hydrogen')) {
+                            modelsToTry.push('gemini-4-hydrogen:low');
+                        }
+                    } else if (discovered && discovered.length > 0) {
+                        const exactMatch = discovered.find(m => m.id === chosenParsed.apiModel);
+                        const fuzzyLiteMatch = (!exactMatch && /lite/i.test(chosenParsed.apiModel))
                             ? discovered.find(m => (/lite/i.test(m.id) || /lite/i.test(m.displayName)) && !deadSet.has(m.id))
                             : null;
                         if (exactMatch) {
-                            modelsToTry.push(exactMatch.id);
+                            modelsToTry.push(chosenParsed.thinkingLevel ? `${exactMatch.id}:${chosenParsed.thinkingLevel}` : exactMatch.id);
                         } else if (fuzzyLiteMatch) {
                             modelsToTry.push(fuzzyLiteMatch.id);
                         }
                     } else {
-                        modelsToTry.push(chosen);
+                        modelsToTry.push(chosenParsed.spec);
                     }
                 }
 
                 // Priority 2: Previously verified working model in this session
-                if (workingModelByKey[activeKey] && !deadSet.has(workingModelByKey[activeKey])) {
+                if (workingModelByKey[activeKey] && !deadSet.has(parseGeminiModelSpec(workingModelByKey[activeKey]).apiModel)) {
                     modelsToTry.push(workingModelByKey[activeKey]);
                 }
 
                 // Priority 3: All other high-quota discovered models (500 RPD Flash-Lite -> 14.4K RPD Gemma 3 -> Standard Flash)
                 modelsToTry.push(...candidatePool);
-                modelsToTry = modelsToTry.filter((v, i, a) => v && a.indexOf(v) === i).slice(0, 6);
+                modelsToTry = modelsToTry.filter((v, i, a) => v && a.indexOf(v) === i).slice(0, 7);
 
                 for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
-                    const modelName = modelsToTry[mIdx];
+                    const specObj = parseGeminiModelSpec(modelsToTry[mIdx]);
+                    const modelName = specObj.apiModel;
                     const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${activeKey}`;
+                    const reqPayload = {
+                        contents: [{ parts: [{ text: combinedPrompt }] }]
+                    };
+                    // Gemini 4 models accept thinkingConfig.thinkingLevel ('low' | 'medium' | 'high' | 'xhigh') — NEVER legacy thinkingBudget!
+                    if (specObj.thinkingLevel && /^gemini-4/i.test(modelName)) {
+                        reqPayload.generationConfig = {
+                            thinkingConfig: { thinkingLevel: specObj.thinkingLevel }
+                        };
+                    }
                     try {
                         const response = await fetch(apiUrl, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                contents: [{ parts: [{ text: combinedPrompt }] }]
-                            })
+                            body: JSON.stringify(reqPayload)
                         });
                         if (response.ok) {
                             const result = await response.json();
-                            const text = result.candidates?.[0]?.content?.parts?.[0]?.text || '';
+                            // Filter out internal thinking/thought parts so Gemini 4 / thinking models always return the clean answer!
+                            const resParts = result.candidates?.[0]?.content?.parts || [];
+                            const nonThoughtText = resParts
+                                .filter(p => !p.thought && typeof p.text === 'string')
+                                .map(p => p.text)
+                                .join('')
+                                .trim();
+                            const text = nonThoughtText || resParts.map(p => (typeof p.text === 'string' ? p.text : '')).join('').trim();
                             if (text) {
                                 currentKeyIndex = idx;
-                                workingModelByKey[activeKey] = modelName;
-                                if (state.geminiModel !== 'auto' && state.geminiModel !== modelName) {
-                                    state.geminiModel = modelName;
-                                    localStorage.setItem('elementVaultGeminiModel', modelName);
+                                lastUsedAiModelSpec = specObj.spec;
+                                if (!overrideSpec) {
+                                    workingModelByKey[activeKey] = specObj.spec;
+                                    if (state.geminiModel !== 'auto' && parseGeminiModelSpec(state.geminiModel).apiModel !== modelName) {
+                                        state.geminiModel = specObj.spec;
+                                        localStorage.setItem('elementVaultGeminiModel', specObj.spec);
+                                    }
                                 }
                                 return text;
                             }
                         } else {
                             const errBody = await response.json().catch(() => ({}));
                             const errText = errBody.error?.message || `HTTP ${response.status}`;
-                            lastErrorMsg = `${modelName} (${response.status}): ${errText}`;
-                            // If API key itself is invalid (403 or 400 API_KEY_INVALID), break model loop and try next key
+                            lastErrorMsg = `${specObj.spec} (${response.status}): ${errText}`;
                             if (response.status === 403 || (response.status === 400 && /key/i.test(errText))) {
                                 break;
                             }
-                            // Mark this specific model as dead (404 NotFound / 429 Quota Exceeded / 400 Unsupported) so we immediately switch to the next working model!
                             if (response.status === 404 || response.status === 429 || response.status === 400) {
                                 deadSet.add(modelName);
                             }
@@ -5124,43 +5201,128 @@
             if (!raw) {
                 return `<p class="text-xs italic text-purple-400">Wala pang notes. Pindutin ang "Edit" para mag-type o magtanong sa chat box sa baba.</p>`;
             }
-            const mathSplitRegex = /(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])/g;
-            const segments = raw.split(mathSplitRegex);
 
-            return segments.map(seg => {
-                if (!seg) return '';
-                if (seg.startsWith('$$') && seg.endsWith('$$')) {
-                    const expr = seg.slice(2, -2).trim();
-                    if (window.katex && window.katex.renderToString) {
-                        try { return window.katex.renderToString(expr, { displayMode: true, throwOnError: false }); } catch (e) {}
-                    }
-                    return escapeHTML(seg);
+            // Step 1: Protect & render all LaTeX expressions into placeholders so Markdown bullets/italics never split inline math!
+            const katexSlots = [];
+            const mathRegex = /(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])/g;
+            const protectedRaw = raw.replace(mathRegex, (seg) => {
+                let rendered = escapeHTML(seg);
+                const isDisplay = (seg.startsWith('$$') && seg.endsWith('$$')) || (seg.startsWith('\\[') && seg.endsWith('\\]'));
+                const expr = (seg.startsWith('$') && !seg.startsWith('$$')) ? seg.slice(1, -1).trim() : seg.slice(2, -2).trim();
+                if (window.katex && window.katex.renderToString) {
+                    try {
+                        rendered = window.katex.renderToString(expr, { displayMode: isDisplay, throwOnError: false });
+                    } catch (e) {}
                 }
-                if (seg.startsWith('\\[') && seg.endsWith('\\]')) {
-                    const expr = seg.slice(2, -2).trim();
-                    if (window.katex && window.katex.renderToString) {
-                        try { return window.katex.renderToString(expr, { displayMode: true, throwOnError: false }); } catch (e) {}
-                    }
-                    return escapeHTML(seg);
+                const token = `@@KATEX_SLOT_${katexSlots.length}@@`;
+                katexSlots.push(rendered);
+                return token;
+            });
+
+            const formatInlineMd = (lineText) => {
+                let s = escapeHTML(lineText);
+                // Highlight Q: and A: prefixes for accumulative Follow-Up Q&A
+                s = s.replace(/^\*\*Q:\*\*\s*/, '<span class="inline-block text-[10px] font-black uppercase tracking-wider bg-purple-200/80 text-purple-900 px-1.5 py-0.5 rounded mr-1">Q</span>');
+                s = s.replace(/^\*\*A:\*\*\s*/, '<span class="inline-block text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded mr-1">A</span>');
+                // Inline code
+                s = s.replace(/`([^`\n]+)`/g, '<code class="px-1 py-0.5 bg-purple-100/80 rounded font-mono text-xs">$1</code>');
+                // Bold (**text**)
+                s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong class="font-extrabold text-purple-950">$1</strong>');
+                // Italic (*text* — strictly single asterisks not adjacent to spaces/asterisks)
+                s = s.replace(/(^|[\s([—–\-/])\*([^*\n]+?)\*(?=$|[\s.,;:!?)\]—–\-/])/g, '$1<em class="italic">$2</em>');
+                // Crisp green pill for (Tama)
+                s = s.replace(/\(Tama\)/g, '<span class="inline-block px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-black align-middle mx-0.5">Tama</span>');
+                return s;
+            };
+
+            // Step 2: Render clean PDF-style paragraphs, dividers, bullet lists, and numbered lists
+            const lines = protectedRaw.split(/\r?\n/);
+            const htmlBlocks = [];
+            let paraBuf = [];
+
+            const flushPara = () => {
+                if (paraBuf.length === 0) return;
+                htmlBlocks.push(`<p class="leading-relaxed">${paraBuf.map(formatInlineMd).join('<br />')}</p>`);
+                paraBuf = [];
+            };
+
+            for (const line of lines) {
+                const trimmed = line.trim();
+                if (!trimmed) {
+                    flushPara();
+                    continue;
                 }
-                if ((seg.startsWith('$') && seg.endsWith('$')) || (seg.startsWith('\\(') && seg.endsWith('\\)'))) {
-                    const expr = seg.startsWith('$') ? seg.slice(1, -1).trim() : seg.slice(2, -2).trim();
-                    if (window.katex && window.katex.renderToString) {
-                        try { return window.katex.renderToString(expr, { displayMode: false, throwOnError: false }); } catch (e) {}
-                    }
-                    return escapeHTML(seg);
+                if (/^-{3,}$/.test(trimmed)) {
+                    flushPara();
+                    htmlBlocks.push('<hr class="my-2.5 border-purple-200/90" />');
+                    continue;
                 }
-                let html = escapeHTML(seg);
-                // Render horizontal separator lines between accumulative Q&A entries
-                html = html.replace(/(?:^|\n)---(?:\n|$)/g, '<hr class="my-2.5 border-purple-200/90" />');
-                // Highlight Q: and A: prefixes cleanly
-                html = html.replace(/(^|\n)\*\*Q:\*\*\s*/g, '$1<span class="inline-block text-[10px] font-black uppercase tracking-wider bg-purple-200/80 text-purple-900 px-1.5 py-0.5 rounded mr-1">Q</span>');
-                html = html.replace(/(^|\n)\*\*A:\*\*\s*/g, '$1<span class="inline-block text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded mr-1">A</span>');
-                // Basic bold & inline code formatting outside LaTeX
-                html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong class="font-extrabold text-purple-950">$1</strong>');
-                html = html.replace(/`([^`\n]+)`/g, '<code class="px-1 py-0.5 bg-purple-100/80 rounded font-mono text-xs">$1</code>');
-                return html;
-            }).join('');
+                const bulletMatch = line.match(/^\s*(?:[-•*]|\u2022)\s+(.+)$/);
+                if (bulletMatch) {
+                    flushPara();
+                    htmlBlocks.push(`<div class="flex items-start gap-2 pl-1.5 leading-relaxed"><span class="text-purple-600 font-black shrink-0 mt-0.5">•</span><div class="flex-1 min-w-0">${formatInlineMd(bulletMatch[1])}</div></div>`);
+                    continue;
+                }
+                const numMatch = line.match(/^\s*(\d+)\.\s+(.+)$/);
+                if (numMatch) {
+                    flushPara();
+                    htmlBlocks.push(`<div class="flex items-start gap-2 pl-1.5 leading-relaxed"><span class="text-purple-700 font-extrabold font-mono text-xs shrink-0 mt-0.5">${numMatch[1]}.</span><div class="flex-1 min-w-0">${formatInlineMd(numMatch[2])}</div></div>`);
+                    continue;
+                }
+                paraBuf.push(trimmed);
+            }
+            flushPara();
+
+            // Step 3: Restore pre-rendered KaTeX HTML
+            let outHtml = `<div class="space-y-2">${htmlBlocks.join('')}</div>`;
+            outHtml = outHtml.replace(/@@KATEX_SLOT_(\d+)@@/g, (_, idxStr) => katexSlots[Number(idxStr)] || '');
+            return outHtml;
+        }
+
+        function parseKeywordsAndExplanationResponse(rawText, stem) {
+            let cleaned = normalizeLatexText(String(rawText || '')).trim();
+            // Strip accidental outer markdown code fence
+            cleaned = cleaned.replace(/^```(?:markdown|text|json)?\s*\n?/i, '').replace(/\n?```\s*$/i, '').trim();
+            // Strip accidental chat closers like "Send lang ng next!"
+            cleaned = cleaned.replace(/\s*Send\s+lang\s+ng\s+next!?\s*$/i, '').trim();
+
+            let keywords = [];
+            let explanation = '';
+
+            // Primary Format: KEYWORDS: kw1 | kw2 | kw3 \n --- \n [PDF-format Markdown]
+            const kwHeaderMatch = cleaned.match(/^(?:\*\*)?KEYWORDS(?:\*\*)?\s*:\s*([^\n]+)\n+(?:---+\s*\n+)?([\s\S]+)$/i);
+            if (kwHeaderMatch) {
+                const rawKwLine = kwHeaderMatch[1].trim();
+                const sep = rawKwLine.includes('|') ? '|' : ',';
+                keywords = rawKwLine.split(sep)
+                    .map(k => k.replace(/^["'`*\-\s]+|["'`*\s]+$/g, '').trim())
+                    .filter(Boolean)
+                    .slice(0, 4);
+                explanation = kwHeaderMatch[2].trim();
+            } else if (/^\s*\{[\s\S]*\}\s*$/.test(cleaned)) {
+                // Graceful legacy JSON fallback
+                try {
+                    const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+                    const parsed = JSON.parse(repairLatexInJsonString(jsonMatch ? jsonMatch[0] : cleaned));
+                    if (Array.isArray(parsed.keywords)) {
+                        keywords = parsed.keywords.map(k => String(k).trim()).filter(Boolean).slice(0, 4);
+                    }
+                    if (parsed.explanation) {
+                        explanation = normalizeLatexText(String(parsed.explanation).trim());
+                    }
+                } catch (e) {
+                    explanation = cleaned;
+                }
+            } else {
+                explanation = cleaned;
+            }
+
+            // Final cleanup of any trailing chat filler inside explanation
+            explanation = explanation.replace(/\s*Send\s+lang\s+ng\s+next!?\s*$/i, '').trim();
+            if (keywords.length === 0) {
+                keywords = extractFallbackKeywords(stem);
+            }
+            return { keywords, explanation };
         }
 
         window.toggleExplanationEditMode = (event) => {
@@ -5241,24 +5403,31 @@
                 }
             }
 
+            if (term.isErroneous && term.trueAnswer && String(term.trueAnswer).trim()) {
+                correctContext = `${String(term.trueAnswer).trim()} (Verified True Answer; book listed: ${term.answer})`;
+            }
+
             const systemPrompt = `You are a Philippine Mechanical Engineering Board Exam tutor helping a student build accumulative study notes on a flashcard.
 The student already has existing notes below and is asking a follow-up question.
 Rules:
-1. Answer ONLY the student's new follow-up question concisely (1 to 3 sentences, or short step-by-step formula breakdown if math). Use clear English or Taglish.
+1. Answer ONLY the student's new follow-up question concisely (1 to 4 sentences, or short bullets/step-by-step formula breakdown if math). Use natural, clear Taglish.
 2. Do NOT repeat the existing notes.
-3. For ALL math formulas, equations, fractions, Greek symbols, or units with exponents, ALWAYS wrap them in valid LaTeX using $...$ (inline) or $$...$$ (display block). Example: $\\eta = 1 - \\frac{T_L}{T_H}$.
-4. Reply with plain formatted text (NOT JSON).`;
+3. For ALL math formulas, equations, chemical formulas, fractions, Greek symbols, or units with exponents, ALWAYS wrap them in valid LaTeX using $...$ (inline) or $$...$$ (display block). Example: $\\eta = 1 - \\frac{T_L}{T_H}$.
+4. Reply with plain formatted Markdown text (NOT JSON, and no chat filler like "Send lang ng next!").`;
 
-            const userQuery = `Question Stem:\n${stem}\n\nChoices:\n${choicesContext}\n\nCorrect Answer:\n${correctContext}\n\nExisting Notes (keep as-is, do not repeat):\n${existingNotes}\n\nStudent's Follow-Up Question:\n${followUpQuestion}`;
+            const userQuery = `Question Stem:\n${stem}\n\nChoices:\n${choicesContext || '(No multiple choices)'}\n\nCorrect Answer:\n${correctContext}\n\nExisting Notes (keep as-is, do not repeat):\n${existingNotes}\n\nStudent's Follow-Up Question:\n${followUpQuestion}`;
 
             try {
-                const rawAnswer = await callGeminiAPI(systemPrompt, userQuery);
+                const rawAnswer = await callGeminiAPI(systemPrompt, userQuery, false, { modelOverride: state.keywordAiModel || 'gemini-4-hydrogen:low' });
                 if (rawAnswer) {
-                    const cleanAnswer = normalizeLatexText(rawAnswer).replace(/^```(?:markdown|text)?\s*|\s*```$/g, '').trim();
+                    const cleanAnswer = normalizeLatexText(rawAnswer)
+                        .replace(/^```(?:markdown|text)?\s*|\s*```$/g, '')
+                        .replace(/\s*Send\s+lang\s+ng\s+next!?\s*$/i, '')
+                        .trim();
                     const updatedNotes = `${existingNotes}\n\n---\n**Q:** ${followUpQuestion}\n**A:** ${cleanAnswer}`;
                     updateTerm(termId, { explanation: updatedNotes, isAppendingAI: false });
                     renderApp();
-                    showToast("Naidagdag na sa notes mo! ✨");
+                    showToast(`Naidagdag na sa notes mo! ✨ (${getGeminiModelShortLabel(lastUsedAiModelSpec || state.keywordAiModel)})`);
                     return;
                 }
             } catch (e) {
@@ -5290,11 +5459,13 @@ Rules:
             updateTerm(termId, { isGeneratingAI: true });
             renderApp();
 
-            const { stem, choicesRaw } = parseQuestionAndChoices(term.question);
+            const { stem, choicesRaw, parsedChoices } = parseQuestionAndChoices(term.question);
             let choicesContext = choicesRaw;
             let correctContext = term.answer;
+            let hasMcqChoices = Boolean(choicesRaw && choicesRaw.trim());
 
             if (state.currentShuffledChoices && state.currentShuffledChoices.cardId === termId && state.currentShuffledChoices.options) {
+                hasMcqChoices = true;
                 choicesContext = state.currentShuffledChoices.options
                     .map(o => `${o.displayLetter}. ${o.text}`)
                     .join('\n');
@@ -5302,15 +5473,40 @@ Rules:
                 if (correctOpt) {
                     correctContext = `${correctOpt.displayLetter}. ${correctOpt.text}`;
                 }
+            } else if (parsedChoices && parsedChoices.length > 0) {
+                hasMcqChoices = true;
+                choicesContext = parsedChoices.map(c => `${c.origLetter}. ${c.text}`).join('\n');
             }
 
-            const systemPrompt = `You are a Philippine Mechanical Engineering Board Exam tutor.
-Analyze the question stem, choices, and correct answer, then return a JSON object with two fields:
-1. "keywords": An array of 1 to 4 exact critical keywords or short phrases copied verbatim from the Question Stem that serve as key clues or trap words (e.g. "pure torsion", "maximum", "EXCEPT").
-2. "explanation": A concise 1–2 sentence explanation (in clear English or Taglish) directly linking those keywords in the stem to why the correct answer is right. Wrap any math/formulas/Greek letters in valid LaTeX using $...$ or $$...$$ (and double-escape backslashes inside JSON like \\\\frac, \\\\tau, \\\\theta).${customInstruction ? `\nIMPORTANT USER INSTRUCTION FOR EXPLANATION: "${customInstruction}"` : ''}
-Respond ONLY with valid JSON: {"keywords": ["..."], "explanation": "..."}`;
+            if (term.isErroneous && term.trueAnswer && String(term.trueAnswer).trim()) {
+                correctContext = `${String(term.trueAnswer).trim()} (Verified True Answer — note: original book listed "${term.answer}", use the verified true answer as Tama!)`;
+            }
 
-            const userQuery = `Question Stem:\n${stem}\n\nChoices:\n${choicesContext}\n\nCorrect Answer:\n${correctContext}${customInstruction ? `\n\nSpecific Instruction: ${customInstruction}` : ''}`;
+            const systemPrompt = `You are an expert Philippine Mechanical Engineering (MELE) Board Exam tutor.
+You are given a board exam question, its choices, and its EXACT Correct Answer.
+Write a crisp, high-retention Taglish study note following this EXACT format (no greetings, no closing chat filler):
+
+KEYWORDS: keyword 1 | keyword 2 | keyword 3
+---
+**Taglish Version:** [Clear, natural Taglish translation/paraphrase of the question stem. Preserve key English engineering terms in *italics* or parentheses, and keep any fill-in-the-blank as _____.]
+
+**Context:** [Clear, practical Taglish engineering explanation of HOW and WHY this works in real machines/systems (1 concise paragraph, or short contrasting bullets / numbered points when explaining opposite conditions like Too Thick vs Too Thin or listing 2–3 core purposes).]
+${hasMcqChoices ? `
+**Difference ng Choices:**
+- **[Correct Letter]. [Correct Choice Text] (Tama):** [Clear reason why this exact choice matches the question's keywords and engineering principle.]
+- **[Wrong Letter]. [Choice Text]:** [Clearly explain what component, opposite condition, or concept this distractor actually describes and why it is wrong.]
+(Cover EVERY remaining choice cleanly; you may group two choices only if they mean the exact same thing, e.g. Primary coolant & Refrigerant.)` : ''}
+
+**Tandaan lang:** [Ultra-memorable 1-line board-exam memory hook using \`=\` or \`→\` (or 2 short contrasting bullets if there is a Too LOW vs Too HIGH / Too THICK vs Too THIN pair).]
+
+STRICT RULES:
+1. Line 1 MUST start with \`KEYWORDS:\` followed by 1 to 4 exact critical clue or trap words/phrases copied VERBATIM from the Question Stem, separated by \`|\` (e.g. \`KEYWORDS: thermal expansion valve | inoperative | iceboxes\`).
+2. Line 2 MUST be \`---\`.
+3. Under \`**Difference ng Choices:**\`, ALWAYS list the Correct Answer FIRST with \`(Tama)\` right before the colon! Use the exact letters and choice texts provided in the prompt.
+4. For ALL math formulas, equations, chemical formulas, temperatures, or units with exponents/subscripts, wrap them in valid LaTeX using \`$...$\` (inline) or \`$$...$$\` (display). Example: \`$0^\\circ\\text{C}$\`, \`$32^\\circ\\text{F}$\`, \`$\\text{CaCl}_2$\`, \`$c_p$\`, \`$\\eta = 1 - \\frac{T_L}{T_H}$\`.
+5. Do NOT wrap the response in code fences (\`\`\`), do NOT output JSON, and do NOT include conversational closers like "Send lang ng next!".${customInstruction ? `\n6. IMPORTANT EXTRA INSTRUCTION FROM STUDENT: "${customInstruction}"` : ''}`;
+
+            const userQuery = `Question Stem:\n${stem}\n\nChoices:\n${choicesContext || '(No multiple choices)'}\n\nCorrect Answer:\n${correctContext}${customInstruction ? `\n\nSpecific Instruction: ${customInstruction}` : ''}`;
 
             if (!(state.geminiApiKey || '').trim()) {
                 const fallbackKw = (Array.isArray(term.keywords) && term.keywords.length > 0)
@@ -5327,29 +5523,19 @@ Respond ONLY with valid JSON: {"keywords": ["..."], "explanation": "..."}`;
             }
 
             try {
-                const rawText = await callGeminiAPI(systemPrompt, userQuery);
+                const rawText = await callGeminiAPI(systemPrompt, userQuery, false, { modelOverride: state.keywordAiModel || 'gemini-4-hydrogen:low' });
 
                 if (rawText) {
-                    let keywords = term.keywords;
-                    let explanation = term.explanation || '';
-                    try {
-                        const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-                        const jsonCandidate = repairLatexInJsonString(jsonMatch ? jsonMatch[0] : rawText);
-                        const parsed = JSON.parse(jsonCandidate);
-                        if (Array.isArray(parsed.keywords) && parsed.keywords.length > 0) {
-                            keywords = parsed.keywords.map(k => String(k).trim()).filter(Boolean);
-                        }
-                        if (parsed.explanation) {
-                            explanation = normalizeLatexText(String(parsed.explanation).trim());
-                        }
-                    } catch (parseErr) {
-                        explanation = normalizeLatexText(rawText.replace(/^```json\s*|\s*```$/g, '').trim());
-                    }
-                    if (!Array.isArray(keywords) || keywords.length === 0) {
-                        keywords = extractFallbackKeywords(stem);
-                    }
-                    updateTerm(termId, { keywords, explanation, isGeneratingAI: false });
+                    const parsedRes = parseKeywordsAndExplanationResponse(rawText, stem);
+                    updateTerm(termId, {
+                        keywords: parsedRes.keywords,
+                        explanation: parsedRes.explanation || term.explanation || '',
+                        isGeneratingAI: false
+                    });
                     renderApp();
+                    if (lastUsedAiModelSpec) {
+                        showToast(`✨ Explanation ready (${getGeminiModelShortLabel(lastUsedAiModelSpec)})`);
+                    }
                     return;
                 }
             } catch (e) {
@@ -14417,7 +14603,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             ${isCommunityTry ? (currentCard.explanation ? `
                             <div class="p-4 bg-purple-50/90 border border-purple-200 rounded-2xl text-left space-y-2 fade-in">
                                 <span class="text-[10px] font-black text-purple-700 uppercase tracking-widest flex items-center gap-1"><i class="ph-fill ph-sparkle"></i> Author's Notes</span>
-                                <div class="text-sm font-medium text-purple-950 leading-relaxed whitespace-pre-wrap break-words">${renderFormattedNotesHtml(currentCard.explanation)}</div>
+                                <div class="text-sm font-medium text-purple-950 leading-relaxed break-words">${renderFormattedNotesHtml(currentCard.explanation)}</div>
                             </div>
                             ` : '') : (!state.showKeywordsExp ? `
                             <button type="button" onclick="window.triggerKeywordsAndExplanation('${currentCard.id}')" class="w-full py-3 px-4 bg-purple-100 hover:bg-purple-200 text-purple-800 rounded-2xl font-bold text-sm flex items-center justify-center gap-2 transition-all active:scale-95 border border-purple-200 shadow-sm">
@@ -14435,11 +14621,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     </span>
                                     <div class="flex items-center gap-1.5 flex-wrap">
                                         <select
-                                            onchange="window.changeGeminiModel(this.value, event)"
-                                            class="text-[10px] font-bold bg-white text-purple-800 border border-purple-200 rounded-lg px-2 py-1 outline-none cursor-pointer max-w-[130px]"
-                                            title="Switch AI Model"
+                                            onchange="window.changeKeywordAiModel(this.value, event)"
+                                            class="text-[10px] font-bold bg-white text-purple-800 border border-purple-200 rounded-lg px-2 py-1 outline-none cursor-pointer max-w-[155px]"
+                                            title="Switch AI Model for Keywords & Explanation (Hydrogen Low / Neon Low / Auto)"
                                         >
-                                            ${AVAILABLE_GEMINI_MODELS.map(m => `<option value="${m.id}" ${state.geminiModel === m.id ? 'selected' : ''}>${m.id === 'auto' ? '⚡ Auto-Rotate' : m.id}</option>`).join('')}
+                                            ${AVAILABLE_GEMINI_MODELS.map(m => `<option value="${m.id}" ${(state.keywordAiModel || 'gemini-4-hydrogen:low') === m.id ? 'selected' : ''}>${escapeHTML(m.shortLabel || m.id)}</option>`).join('')}
                                         </select>
                                         <button
                                             type="button"
@@ -14477,7 +14663,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     class="w-full p-2.5 text-sm font-medium text-purple-950 bg-white border border-purple-300 rounded-xl focus:ring-2 focus:ring-purple-400 outline-none resize-y leading-relaxed font-mono"
                                 >${escapeHTML(normalizeLatexText(currentCard.explanation || ''))}</textarea>
                                 ` : `
-                                <div class="w-full p-3 text-sm font-medium text-purple-950 bg-white/95 border border-purple-200 rounded-xl leading-relaxed whitespace-pre-wrap break-words overflow-x-auto max-h-80 overflow-y-auto custom-scrollbar">
+                                <div class="w-full p-3.5 text-sm font-medium text-purple-950 bg-white/95 border border-purple-200 rounded-xl leading-relaxed break-words overflow-x-auto max-h-[28rem] overflow-y-auto custom-scrollbar">
                                     ${renderFormattedNotesHtml(currentCard.explanation || '')}
                                 </div>
                                 `}
@@ -16582,7 +16768,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             </p>
                             <div>
                                 <div class="flex items-center justify-between mb-1.5">
-                                    <label class="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Active AI Model</label>
+                                    <label class="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">General AI Model (TTS / Taglish)</label>
                                     <button onclick="window.syncAvailableGeminiModels(event)" class="text-[11px] font-bold text-blue-600 hover:text-blue-800 flex items-center gap-1 bg-blue-50 px-2 py-0.5 rounded-md border border-blue-200">
                                         <i class="ph-bold ph-arrows-clockwise"></i> Detect Models from Key
                                     </button>
@@ -16592,6 +16778,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     class="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-xs md:text-sm font-bold text-slate-800 cursor-pointer"
                                 >
                                     ${AVAILABLE_GEMINI_MODELS.map(m => `<option value="${m.id}" ${state.geminiModel === m.id ? 'selected' : ''}>${escapeHTML(m.label)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div>
+                                <label class="text-[11px] font-bold text-purple-600 uppercase tracking-wider mb-1.5 block">Keywords &amp; Explanation Model (Hydrogen / Neon Low)</label>
+                                <select
+                                    id="keyword-model-select"
+                                    class="w-full p-3 bg-purple-50/90 border border-purple-200 rounded-xl focus:ring-2 focus:ring-purple-500 outline-none text-xs md:text-sm font-bold text-purple-950 cursor-pointer"
+                                >
+                                    ${AVAILABLE_GEMINI_MODELS.map(m => `<option value="${m.id}" ${(state.keywordAiModel || 'gemini-4-hydrogen:low') === m.id ? 'selected' : ''}>${escapeHTML(m.label)}</option>`).join('')}
                                 </select>
                             </div>
                             <div>
