@@ -206,6 +206,7 @@
         html.dark .bg-rose-100, html.dark .bg-rose-100\/80, html.dark .bg-rose-200, html.dark .bg-red-100, html.dark .bg-red-200 { background-color: rgba(244, 63, 94, 0.24) !important; }
         html.dark .bg-purple-50, html.dark .bg-purple-50\/90 { background-color: rgba(168, 85, 247, 0.16) !important; }
         html.dark .bg-purple-100, html.dark .bg-purple-100\/80, html.dark .bg-purple-200\/80 { background-color: rgba(168, 85, 247, 0.26) !important; }
+        html.dark .bg-fuchsia-100 { background-color: rgba(217, 70, 239, 0.24) !important; }
 
         /* Accent Borders in Dark Mode */
         html.dark .border-blue-100, html.dark .border-blue-100\/80, html.dark .border-blue-200, html.dark .border-blue-200\/80, html.dark .border-blue-300 { border-color: rgba(59, 130, 246, 0.42) !important; }
@@ -219,6 +220,7 @@
         html.dark .border-orange-200, html.dark .border-orange-300 { border-color: rgba(249, 115, 22, 0.45) !important; }
         html.dark .border-rose-100, html.dark .border-rose-200, html.dark .border-rose-300, html.dark .border-red-200, html.dark .border-red-300 { border-color: rgba(244, 63, 94, 0.45) !important; }
         html.dark .border-purple-100, html.dark .border-purple-200, html.dark .border-purple-200\/90, html.dark .border-purple-200\/70, html.dark .border-purple-300 { border-color: rgba(168, 85, 247, 0.42) !important; }
+        html.dark .border-fuchsia-300 { border-color: rgba(217, 70, 239, 0.48) !important; }
 
         /* Accent Texts in Dark Mode (Luminous & High-Contrast — Covers ALL -600 to -950 Shades!) */
         html.dark .text-blue-600 { color: #60a5fa !important; }
@@ -243,6 +245,7 @@
         html.dark .text-rose-950 { color: #ffe4e6 !important; }
         html.dark .text-purple-600, html.dark .text-purple-700, html.dark .text-purple-800, html.dark .text-purple-900 { color: #d8b4fe !important; }
         html.dark .text-purple-950 { color: #f3e8ff !important; }
+        html.dark .text-fuchsia-600, html.dark .text-fuchsia-700, html.dark .text-fuchsia-800 { color: #f0abfc !important; }
         html.dark .text-green-700, html.dark .text-lime-700 { color: #86efac !important; }
         html.dark .text-cyan-600 { color: #22d3ee !important; }
         html.dark .bg-lime-50 { background-color: rgba(132, 204, 22, 0.14) !important; }
@@ -412,6 +415,7 @@
             customIntakeRate: 10, // cards/day when intakeRateMode === 'custom'
             hudStakesMode: 'stakes', // 'stakes' (Pre-Answer Stakes) | 'clean' (Clean Exam / Post-Reveal Only)
             queueMode: 'smart', // 'smart' (Warm-Up + Interleaved Leeches) | 'leeches' (Highest Leech Rating -> Lowest) | 'random'
+            showExactLeechTiers: false, // Ephemeral toggle on Daily Review Load Queue to expand >6 distinct miss counts
             weeklyTargets: { 0: 120, 1: 80, 2: 80, 3: 80, 4: 80, 5: 80, 6: 50 }, // Sun(0)..Sat(6) adaptive daily targets
             weeklyWaveAvgGoal: 200, // Desired daily average total cards/day across the week (e.g., 200/d = 1,400/wk)
             weeklyNewCardsGoal: 200, // Desired weekly new cards tried (graduatedDate-based)
@@ -3124,6 +3128,96 @@
             return list;
         }
 
+        function getReviewQueueLoadBreakdown(cards, expandExact = false) {
+            const list = Array.isArray(cards) ? cards : [];
+            const liveTermMap = new Map((state.terms || []).map(t => [t.id, t]));
+            let extremeLeechCount = 0; // Active Leech (L1-L2) with >= 8 misses
+            let highLeechCount = 0;    // Active Leech (L1-L2) with 4-7 misses
+            let leechCount = 0;        // Active Leech (L1-L2) with 2-3 misses
+            let weakOnlyCount = 0;     // Non-leech Weak (L1-L2, 0-1 misses or erroneous)
+            let strongCount = 0;       // Strong (L3+)
+            let maxLeechMiss = 0;      // Worst single active leech miss count remaining
+            const missBuckets = {};    // Active leech exact miss-count histogram
+
+            for (let i = 0; i < list.length; i++) {
+                const raw = list[i];
+                if (!raw) continue;
+                const c = liveTermMap.get(raw.id) || raw;
+                const lvl = Number(c.level) || 0;
+                const misses = Number(c.incorrect) || 0;
+                if (isActiveLeechCard(c)) {
+                    if (misses >= 8) extremeLeechCount++;
+                    else if (misses >= 4) highLeechCount++;
+                    else leechCount++;
+                    if (misses > maxLeechMiss) maxLeechMiss = misses;
+                    missBuckets[misses] = (missBuckets[misses] || 0) + 1;
+                } else if (lvl <= 2) {
+                    weakOnlyCount++;
+                } else {
+                    strongCount++;
+                }
+            }
+
+            const sortedKeys = Object.keys(missBuckets).map(Number).sort((a, b) => b - a);
+            const hasGroupedRollup = sortedKeys.length > 6;
+            let missPills = [];
+
+            if (expandExact || !hasGroupedRollup) {
+                missPills = sortedKeys.map(k => ({
+                    label: `${k}×`,
+                    count: missBuckets[k],
+                    severity: k >= 8 ? 'extreme' : (k >= 4 ? 'high' : 'base'),
+                    title: `${missBuckets[k]} remaining active leech${missBuckets[k] === 1 ? '' : 'es'} missed ${k}×`
+                }));
+            } else {
+                const brackets = maxLeechMiss >= 16
+                    ? [
+                        { min: 16, max: Infinity, severity: 'extreme' },
+                        { min: 12, max: 15, severity: 'extreme' },
+                        { min: 8, max: 11, severity: 'extreme' },
+                        { min: 4, max: 7, severity: 'high' },
+                        { min: 3, max: 3, severity: 'base' },
+                        { min: 2, max: 2, severity: 'base' }
+                    ]
+                    : [
+                        { min: 12, max: Infinity, severity: 'extreme' },
+                        { min: 8, max: 11, severity: 'extreme' },
+                        { min: 4, max: 7, severity: 'high' },
+                        { min: 3, max: 3, severity: 'base' },
+                        { min: 2, max: 2, severity: 'base' }
+                    ];
+
+                brackets.forEach(b => {
+                    const matchedKeys = sortedKeys.filter(k => k >= b.min && k <= b.max);
+                    if (matchedKeys.length === 0) return;
+                    const count = matchedKeys.reduce((sum, k) => sum + missBuckets[k], 0);
+                    const exactDetail = matchedKeys.map(k => `${k}×:${missBuckets[k]}`).join(', ');
+                    const label = matchedKeys.length === 1
+                        ? `${matchedKeys[0]}×`
+                        : (b.max === Infinity ? `${b.min}+×` : `${b.min}–${b.max}×`);
+                    missPills.push({
+                        label,
+                        count,
+                        severity: b.severity,
+                        title: `${count} remaining active leech${count === 1 ? '' : 'es'} (${exactDetail})`
+                    });
+                });
+            }
+
+            return {
+                extremeLeechCount,
+                highLeechCount,
+                leechCount,
+                totalActiveLeeches: extremeLeechCount + highLeechCount + leechCount,
+                weakOnlyCount,
+                totalWeakL1L2: extremeLeechCount + highLeechCount + leechCount + weakOnlyCount,
+                strongCount,
+                maxLeechMiss,
+                hasGroupedRollup,
+                missPills
+            };
+        }
+
         // Feature 3: Smart Queue Builder (Warm-Up 3 Normal Cards + Interleaved Leeches capped at 5 per 25-card window)
         function buildSmartInterleavedQueue(cards) {
             const normals = cards.filter(c => !isActiveLeechCard(c));
@@ -3673,6 +3767,11 @@
                         ? "🔥 Leeches Mode: Highest Leeches First → Lowest!"
                         : "Queue: Classic Random Order 🔀"
             );
+        };
+        window.toggleExactLeechTiers = (event) => {
+            if (event) event.stopPropagation();
+            state.showExactLeechTiers = !state.showExactLeechTiers;
+            renderApp();
         };
         window.toggleWeeklyTargetEditor = () => {
             state.showWeeklyTargetEditor = !state.showWeeklyTargetEditor;
@@ -10938,11 +11037,16 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 <button type="button" onclick="window.setQueueMode('random')" class="flex-1 py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'random' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Classic shuffled order">🔀 Random</button>
                             </div>
                             ${state.queueMode === 'leeches' ? (() => {
-                                const dueActiveLeeches = dueTerms.filter(isActiveLeechCard).length;
+                                const dueBreakdown = getReviewQueueLoadBreakdown(dueTerms);
                                 const dueWithMisses = dueTerms.filter(t => (Number(t.incorrect) || 0) > 0).length;
-                                return `<div class="mb-3 px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-[10px] font-extrabold text-rose-700 flex items-center justify-between gap-1">
+                                const topBadge = dueBreakdown.extremeLeechCount > 0
+                                    ? `<span class="text-fuchsia-700">${dueBreakdown.extremeLeechCount} crit (8+×, max ${dueBreakdown.maxLeechMiss}×)</span> • `
+                                    : (dueBreakdown.highLeechCount > 0
+                                        ? `<span class="text-rose-700">${dueBreakdown.highLeechCount} high (4-7×)</span> • `
+                                        : '');
+                                return `<div class="mb-3 px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-[10px] font-extrabold text-rose-700 flex items-center justify-between gap-1 flex-wrap">
                                     <span>🔥 High → Low Leech Order</span>
-                                    <span class="font-mono">${dueActiveLeeches} leech${dueActiveLeeches === 1 ? '' : 'es'} • ${dueWithMisses} missed</span>
+                                    <span class="font-mono">${topBadge}${dueBreakdown.totalActiveLeeches} leech${dueBreakdown.totalActiveLeeches === 1 ? '' : 'es'} • ${dueWithMisses} missed</span>
                                 </div>`;
                             })() : ''}
                         </div>
@@ -14178,31 +14282,59 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
             let sessionProgressHtml = '';
             if (state.sessionData.type === 'review') {
-                const totalCards = state.sessionData.initialQueueLength || state.sessionData.queue.length;
+                const totalCards = Math.max(state.sessionData.initialQueueLength || 0, state.sessionData.queue.length, 1);
                 const completedCount = state.currentCardIndex;
                 
-                let remainingQueue = state.sessionData.queue.slice(state.currentCardIndex);
-                let redCount = remainingQueue.filter(c => c.level <= 2).length;
-                let greenCount = remainingQueue.filter(c => c.level > 2).length;
+                const remainingQueue = state.sessionData.queue.slice(state.currentCardIndex);
+                const qLoad = getReviewQueueLoadBreakdown(remainingQueue, Boolean(state.showExactLeechTiers));
                 
-                let completedPct = (completedCount / totalCards) * 100;
-                let redPct = (redCount / totalCards) * 100;
-                let greenPct = (greenCount / totalCards) * 100;
+                const completedPct = (completedCount / totalCards) * 100;
+                const extremeLeechPct = (qLoad.extremeLeechCount / totalCards) * 100;
+                const highLeechPct = (qLoad.highLeechCount / totalCards) * 100;
+                const leechPct = (qLoad.leechCount / totalCards) * 100;
+                const weakOnlyPct = (qLoad.weakOnlyCount / totalCards) * 100;
+                const strongPct = (qLoad.strongCount / totalCards) * 100;
+
+                const leechPillsHtml = qLoad.missPills.length > 0 ? `
+                    <div class="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                        <span class="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">🔥 Leeches (${qLoad.totalActiveLeeches}${qLoad.maxLeechMiss >= 4 ? ` • max ${qLoad.maxLeechMiss}×` : ''}):</span>
+                        ${qLoad.missPills.map(p => {
+                            const pillCls = p.severity === 'extreme'
+                                ? 'bg-fuchsia-100 text-fuchsia-800 border-fuchsia-300'
+                                : p.severity === 'high'
+                                    ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                    : 'bg-orange-100 text-orange-800 border-orange-300';
+                            return `<span class="px-1.5 py-0.5 rounded-md text-[10px] font-black font-mono border ${pillCls}" title="${escapeHTML(p.title)}">${p.label}: ${p.count}</span>`;
+                        }).join('')}
+                        ${qLoad.hasGroupedRollup ? `
+                        <button type="button" onclick="window.toggleExactLeechTiers(event)" class="px-1.5 py-0.5 rounded-md text-[10px] font-extrabold border border-slate-200 bg-slate-100 hover:bg-slate-200 text-slate-600 transition-colors cursor-pointer" title="${state.showExactLeechTiers ? 'Collapse back to compact range brackets' : 'Expand all exact miss counts'}">
+                            ${state.showExactLeechTiers ? 'Grouped ▴' : 'Exact ▾'}
+                        </button>
+                        ` : ''}
+                    </div>
+                ` : '';
 
                 sessionProgressHtml = `
                 <div class="w-full max-w-2xl mx-auto mb-4 fade-in">
-                    <div class="flex justify-between items-end mb-1.5">
+                    <div class="flex flex-wrap justify-between items-end gap-x-3 gap-y-1 mb-1.5">
                         <span class="text-xs font-bold text-slate-500 uppercase tracking-wider">Daily Review Load Queue</span>
-                        <div class="flex gap-3 text-xs font-bold">
-                            <span class="text-rose-500"><i class="ph-fill ph-warning-circle"></i> Weak (L1-L2): ${redCount}</span>
-                            <span class="text-emerald-500"><i class="ph-fill ph-check-circle"></i> Strong (L3+): ${greenCount}</span>
+                        <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs font-bold">
+                            ${qLoad.extremeLeechCount > 0 ? `<span class="text-fuchsia-600" title="Critical Active Leeches missed 8+ times (L1–L2, max ${qLoad.maxLeechMiss}×)"><i class="ph-fill ph-fire"></i> Crit (8+×): ${qLoad.extremeLeechCount}</span>` : ''}
+                            ${qLoad.highLeechCount > 0 ? `<span class="text-rose-600" title="High Active Leeches missed 4–7 times (L1–L2)"><i class="ph-fill ph-warning-octagon"></i> High (4-7×): ${qLoad.highLeechCount}</span>` : ''}
+                            ${qLoad.leechCount > 0 ? `<span class="text-orange-600" title="Active Leeches missed 2–3 times (L1–L2)"><i class="ph-fill ph-warning"></i> Leech (2-3×): ${qLoad.leechCount}</span>` : ''}
+                            <span class="text-amber-600" title="Non-leech Weak cards (L1–L2, 0–1 misses)"><i class="ph-fill ph-warning-circle"></i> Weak (L1-L2): ${qLoad.weakOnlyCount}</span>
+                            <span class="text-emerald-500" title="Strong cards (L3+)"><i class="ph-fill ph-check-circle"></i> Strong (L3+): ${qLoad.strongCount}</span>
                         </div>
                     </div>
                     <div class="w-full h-2.5 bg-slate-100 rounded-full flex overflow-hidden border border-slate-200 shadow-inner">
-                        <div class="h-full bg-slate-300 transition-all duration-300" style="width: ${completedPct}%" title="Completed"></div>
-                        <div class="h-full bg-rose-500 transition-all duration-300" style="width: ${redPct}%" title="Weak Cards Remaining"></div>
-                        <div class="h-full bg-emerald-400 transition-all duration-300" style="width: ${greenPct}%" title="Strong Cards Remaining"></div>
+                        ${completedCount > 0 ? `<div class="h-full bg-slate-300 transition-all duration-300" style="width: ${completedPct}%" title="Completed: ${completedCount}"></div>` : ''}
+                        ${qLoad.extremeLeechCount > 0 ? `<div class="h-full bg-fuchsia-500 min-w-[4px] transition-all duration-300" style="width: ${extremeLeechPct}%" title="Critical Leeches (8+× missed, L1–L2): ${qLoad.extremeLeechCount}"></div>` : ''}
+                        ${qLoad.highLeechCount > 0 ? `<div class="h-full bg-rose-500 min-w-[4px] transition-all duration-300" style="width: ${highLeechPct}%" title="High Leeches (4–7× missed, L1–L2): ${qLoad.highLeechCount}"></div>` : ''}
+                        ${qLoad.leechCount > 0 ? `<div class="h-full bg-orange-500 min-w-[4px] transition-all duration-300" style="width: ${leechPct}%" title="Active Leeches (2–3× missed, L1–L2): ${qLoad.leechCount}"></div>` : ''}
+                        ${qLoad.weakOnlyCount > 0 ? `<div class="h-full bg-yellow-400 transition-all duration-300" style="width: ${weakOnlyPct}%" title="Weak Non-Leech (L1–L2, 0–1 misses): ${qLoad.weakOnlyCount}"></div>` : ''}
+                        ${qLoad.strongCount > 0 ? `<div class="h-full bg-emerald-400 transition-all duration-300" style="width: ${strongPct}%" title="Strong Cards Remaining (L3+): ${qLoad.strongCount}"></div>` : ''}
                     </div>
+                    ${leechPillsHtml}
                 </div>
                 `;
             }
