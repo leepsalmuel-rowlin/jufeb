@@ -147,6 +147,7 @@
         html.dark ::-webkit-scrollbar-thumb { background: #334155; }
         html.dark ::-webkit-scrollbar-thumb:hover { background: #475569; }
         html.dark .katex { color: inherit; }
+        .note-img-surface { background-color: #ffffff !important; }
 
         /* Primary & Secondary Surfaces */
         html.dark .bg-white { background-color: #131c2e !important; }
@@ -786,13 +787,18 @@
 
                 if (localProgressNewer) {
                     localHadNewer = true;
-                    // Preserve newer local review state + keep any richer notes/taglish from either side
-                    merged.push({
+                    // Preserve newer local review state + keep any richer notes/images/taglish from either side
+                    const mergedNoteImages = (ct.noteImages || lt.noteImages)
+                        ? { ...(ct.noteImages || {}), ...(lt.noteImages || {}) }
+                        : undefined;
+                    const mergedCard = {
                         ...ct,
                         ...lt,
                         explanation: lt.explanation || ct.explanation || '',
                         taglishSimplified: lt.taglishSimplified || ct.taglishSimplified || null
-                    });
+                    };
+                    if (mergedNoteImages && Object.keys(mergedNoteImages).length > 0) mergedCard.noteImages = mergedNoteImages;
+                    merged.push(mergedCard);
                 } else {
                     // Keep cloud state, plus retain local TTS caches (since cloud strips regenerable TTS caches)
                     const outCard = { ...ct };
@@ -801,6 +807,11 @@
                     if (localHasUnsyncedChanges && lt.explanation && !outCard.explanation) {
                         outCard.explanation = lt.explanation;
                         localHadNewer = true;
+                    }
+                    if (localHasUnsyncedChanges && lt.noteImages && Object.keys(lt.noteImages).length > 0) {
+                        const prevCount = outCard.noteImages ? Object.keys(outCard.noteImages).length : 0;
+                        outCard.noteImages = { ...(outCard.noteImages || {}), ...lt.noteImages };
+                        if (Object.keys(outCard.noteImages).length > prevCount) localHadNewer = true;
                     }
                     if (localHasUnsyncedChanges && lt.taglishSimplified && !outCard.taglishSimplified) {
                         outCard.taglishSimplified = lt.taglishSimplified;
@@ -986,10 +997,17 @@
         function saveData() {
             const cleanedTerms = cleanTermsForStorage(state.terms, false);
             safeLocalStorageSet('elementVaultFolders', JSON.stringify(state.folders));
-            // Resilient localStorage write: if 5MB quota is hit, auto-strip regenerable TTS caches & retry!
+            // Resilient localStorage write: if 5MB quota is hit, auto-strip regenerable TTS caches (and as last resort, noteImages locally while keeping full images in memory & Cloud Sync shards!)
             if (!safeLocalStorageSet('elementVaultTerms', JSON.stringify(cleanedTerms))) {
                 const compactTerms = cleanTermsForStorage(state.terms, true);
-                safeLocalStorageSet('elementVaultTerms', JSON.stringify(compactTerms));
+                if (!safeLocalStorageSet('elementVaultTerms', JSON.stringify(compactTerms))) {
+                    const textOnlyFallback = compactTerms.map(t => {
+                        if (!t || !t.noteImages) return t;
+                        const { noteImages, ...rest } = t;
+                        return rest;
+                    });
+                    safeLocalStorageSet('elementVaultTerms', JSON.stringify(textOnlyFallback));
+                }
             }
             safeLocalStorageSet('elementVaultHistory', JSON.stringify(state.history));
             if (state.activityLog) {
@@ -5334,13 +5352,76 @@
                 .replace(/\x08(eta\b|ar\b|egin\b)/g, '\\b$1');
         }
 
-        function renderFormattedNotesHtml(text) {
+        function normalizeGeminiMarkdownLine(lineText) {
+            // Walk genuine backtick code spans in strict left-to-right pairs so we NEVER match text between two separate spans!
+            // Repairs Gemini's overlapping bold+backtick quirk: e.g. **A. `300 to 400 °C**` -> **A. `300 to 400 °C`**
+            return String(lineText || '').replace(/`([^`\n]+)`/g, (full, inner) => {
+                if (inner.endsWith('**') && !inner.startsWith('**')) {
+                    const clean = inner.slice(0, -2);
+                    return clean ? `\`${clean}\`**` : full;
+                }
+                if (inner.startsWith('**') && !inner.endsWith('**')) {
+                    const clean = inner.slice(2);
+                    return clean ? `**\`${clean}\`` : full;
+                }
+                return full;
+            });
+        }
+
+        function splitMarkdownTableRow(line) {
+            let s = String(line || '').trim();
+            if (s.startsWith('|')) s = s.slice(1);
+            if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+            const cells = [];
+            let cur = '';
+            let inCode = false;
+            for (let i = 0; i < s.length; i++) {
+                const ch = s[i];
+                if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+                    cur += '|';
+                    i++;
+                    continue;
+                }
+                if (ch === '`') inCode = !inCode;
+                if (ch === '|' && !inCode) {
+                    cells.push(cur.trim());
+                    cur = '';
+                } else {
+                    cur += ch;
+                }
+            }
+            cells.push(cur.trim());
+            return cells;
+        }
+
+        function isMarkdownTableSeparator(line) {
+            const trimmed = String(line || '').trim();
+            if (!trimmed.includes('|')) return false;
+            return /^\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?$/.test(trimmed);
+        }
+
+        function resolveNoteImageSrc(rawSrc, noteImages) {
+            const src = String(rawSrc || '').trim();
+            if (!src) return '';
+            if (src.startsWith('noteimg:')) {
+                const imgId = src.slice(8).trim();
+                const mapped = noteImages && typeof noteImages === 'object' ? noteImages[imgId] : '';
+                return (typeof mapped === 'string' && mapped.startsWith('data:image/')) ? mapped : '';
+            }
+            if (/^data:image\/(?:png|jpeg|jpg|webp|gif|svg\+xml);base64,/i.test(src)) return src;
+            if (/^https?:\/\//i.test(src)) return src;
+            return '';
+        }
+
+        function renderFormattedNotesHtml(text, noteImages = null, options = null) {
+            const opts = options || {};
+            const isCompact = Boolean(opts.compact);
             const raw = normalizeLatexText(text || '').trim();
             if (!raw) {
-                return `<p class="text-xs italic text-purple-400">Wala pang notes. Pindutin ang "Edit" para mag-type o magtanong sa chat box sa baba.</p>`;
+                return `<p class="text-xs italic text-purple-400">Wala pang notes. Pindutin ang "Edit" para mag-type, mag-paste galing Gemini, o magtanong sa chat box sa baba.</p>`;
             }
 
-            // Step 1: Protect & render all LaTeX expressions into placeholders so Markdown bullets/italics never split inline math!
+            // Step 1: Protect & render all LaTeX expressions into placeholders so Markdown bullets/italics/tables never split inline math!
             const katexSlots = [];
             const mathRegex = /(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\])/g;
             const protectedRaw = raw.replace(mathRegex, (seg) => {
@@ -5357,23 +5438,49 @@
                 return token;
             });
 
+            const renderImageBlockHtml = (altText, rawSrc) => {
+                if (isCompact) {
+                    return `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[10px] font-bold">🖼️ ${escapeHTML(altText || 'Image')}</span>`;
+                }
+                const resolvedSrc = resolveNoteImageSrc(rawSrc, noteImages);
+                if (!resolvedSrc) {
+                    return `<div class="my-2 px-3 py-2 rounded-xl border border-dashed border-purple-300 bg-purple-50 text-[11px] font-bold text-purple-700 flex items-center gap-1.5"><i class="ph-bold ph-image text-sm shrink-0"></i><span>Missing image (${escapeHTML(altText || rawSrc)}) — i-click ang Edit tapos Ctrl+V para mag-embed ng image.</span></div>`;
+                }
+                const cleanAlt = String(altText || '').trim();
+                const showCaption = Boolean(cleanAlt && !/^(?:image|img|graph|pasted image)$/i.test(cleanAlt));
+                return `
+                <figure class="my-2.5 rounded-xl overflow-hidden border border-purple-200 shadow-sm note-img-surface">
+                    <img src="${escapeHTML(resolvedSrc)}" alt="${escapeHTML(cleanAlt || 'Note image')}" onclick="window.openNoteImageLightbox(this.src, event)" class="w-full max-h-80 object-contain note-img-surface cursor-zoom-in mx-auto block" loading="lazy" title="Click to zoom image" />
+                    ${showCaption ? `<figcaption class="px-2.5 py-1 text-[10px] font-bold text-slate-500 bg-slate-50 border-t border-slate-100 text-center">${escapeHTML(cleanAlt)}</figcaption>` : ''}
+                </figure>`;
+            };
+
             const formatInlineMd = (lineText) => {
-                let s = escapeHTML(lineText);
+                let s = escapeHTML(normalizeGeminiMarkdownLine(lineText));
+                // Protect inline code spans first so asterisks inside code never trigger italics & bold wraps cleanly around code!
+                const codeSlots = [];
+                s = s.replace(/`([^`\n]+)`/g, (_, codeInner) => {
+                    const idx = codeSlots.length;
+                    codeSlots.push(`<code class="px-1 py-0.5 bg-purple-100/80 text-purple-900 rounded font-mono text-xs">${codeInner}</code>`);
+                    return `@@CODE_SLOT_${idx}@@`;
+                });
                 // Highlight Q: and A: prefixes for accumulative Follow-Up Q&A
                 s = s.replace(/^\*\*Q:\*\*\s*/, '<span class="inline-block text-[10px] font-black uppercase tracking-wider bg-purple-200/80 text-purple-900 px-1.5 py-0.5 rounded mr-1">Q</span>');
                 s = s.replace(/^\*\*A:\*\*\s*/, '<span class="inline-block text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded mr-1">A</span>');
-                // Inline code
-                s = s.replace(/`([^`\n]+)`/g, '<code class="px-1 py-0.5 bg-purple-100/80 rounded font-mono text-xs">$1</code>');
+                // Inline markdown image fallback (if mixed inline with text)
+                s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, src) => renderImageBlockHtml(alt, src));
                 // Bold (**text**)
-                s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong class="font-extrabold text-purple-950">$1</strong>');
+                s = s.replace(/\*\*([^*\n]+?)\*\*/g, '<strong class="font-extrabold text-purple-950">$1</strong>');
                 // Italic (*text* — strictly single asterisks not adjacent to spaces/asterisks)
                 s = s.replace(/(^|[\s([—–\-/])\*([^*\n]+?)\*(?=$|[\s.,;:!?)\]—–\-/])/g, '$1<em class="italic">$2</em>');
                 // Crisp green pill for (Tama)
                 s = s.replace(/\(Tama\)/g, '<span class="inline-block px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-black align-middle mx-0.5">Tama</span>');
+                // Restore inline code slots
+                s = s.replace(/@@CODE_SLOT_(\d+)@@/g, (_, idxStr) => codeSlots[Number(idxStr)] || '');
                 return s;
             };
 
-            // Step 2: Render clean PDF-style paragraphs, dividers, bullet lists, and numbered lists
+            // Step 2: Render clean PDF/Gemini-style headings, tables, images, code blocks, quotes, dividers, lists & paragraphs
             const lines = protectedRaw.split(/\r?\n/);
             const htmlBlocks = [];
             let paraBuf = [];
@@ -5384,29 +5491,150 @@
                 paraBuf = [];
             };
 
-            for (const line of lines) {
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
                 const trimmed = line.trim();
                 if (!trimmed) {
                     flushPara();
                     continue;
                 }
-                if (/^-{3,}$/.test(trimmed)) {
+
+                // Fenced Code Block (```)
+                if (trimmed.startsWith('```')) {
                     flushPara();
-                    htmlBlocks.push('<hr class="my-2.5 border-purple-200/90" />');
+                    const codeLines = [];
+                    i++;
+                    while (i < lines.length && !lines[i].trim().startsWith('```')) {
+                        codeLines.push(lines[i]);
+                        i++;
+                    }
+                    if (isCompact) {
+                        htmlBlocks.push(`<span class="inline-block px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono text-[10px]">[Code]</span>`);
+                    } else {
+                        htmlBlocks.push(`<pre class="my-2 p-3 rounded-xl bg-slate-100 border border-slate-200 text-xs font-mono text-slate-800 overflow-x-auto leading-relaxed">${escapeHTML(codeLines.join('\n'))}</pre>`);
+                    }
                     continue;
                 }
+
+                // Horizontal Rule (--- or ***)
+                if (/^(?:-{3,}|\*{3,})$/.test(trimmed)) {
+                    flushPara();
+                    if (!isCompact) htmlBlocks.push('<hr class="my-2.5 border-purple-200/90" />');
+                    continue;
+                }
+
+                // Standalone Markdown Image (![alt](src))
+                const standaloneImgMatch = trimmed.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+                if (standaloneImgMatch) {
+                    flushPara();
+                    htmlBlocks.push(renderImageBlockHtml(standaloneImgMatch[1], standaloneImgMatch[2]));
+                    continue;
+                }
+
+                // Standalone [image] Placeholder (from Gemini plain-text copy or CORS-blocked copy)
+                if (/^\[image\]$/i.test(trimmed)) {
+                    flushPara();
+                    if (isCompact) {
+                        htmlBlocks.push(`<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[10px] font-bold">🖼️ [image]</span>`);
+                    } else {
+                        htmlBlocks.push(`<div class="my-2 px-3 py-2 rounded-xl border border-dashed border-purple-300 bg-purple-50 text-[11px] font-bold text-purple-700 flex items-center gap-1.5"><i class="ph-bold ph-image text-sm shrink-0"></i><span>[image] placeholder — click <b>Edit</b> tapos i-<b>Ctrl+V</b> ang copied image/graph galing Gemini para lumabas dito!</span></div>`);
+                    }
+                    continue;
+                }
+
+                // Markdown Table (Header line + | --- | separator + Body rows)
+                if (trimmed.includes('|') && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1])) {
+                    flushPara();
+                    const headers = splitMarkdownTableRow(line);
+                    const sepCells = splitMarkdownTableRow(lines[i + 1]);
+                    const aligns = sepCells.map(c => {
+                        const s = c.trim();
+                        if (s.startsWith(':') && s.endsWith(':')) return 'text-center';
+                        if (s.endsWith(':')) return 'text-right';
+                        return 'text-left';
+                    });
+                    i += 2;
+                    const bodyRows = [];
+                    while (i < lines.length && lines[i].trim() && lines[i].includes('|') && !isMarkdownTableSeparator(lines[i])) {
+                        bodyRows.push(splitMarkdownTableRow(lines[i]));
+                        i++;
+                    }
+                    i--; // loop will increment
+
+                    if (isCompact) {
+                        htmlBlocks.push(`<span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 text-[10px] font-bold">📊 Table (${bodyRows.length} rows)</span>`);
+                    } else {
+                        const headHtml = headers.map((h, colIdx) =>
+                            `<th class="px-2.5 py-2 font-black text-purple-900 ${aligns[colIdx] || 'text-left'}">${formatInlineMd(h)}</th>`
+                        ).join('');
+
+                        const rowsHtml = bodyRows.map(row => {
+                            const isCorrectRow = row.some(cell => /^(?:tama|correct|✅|✓)$/i.test(String(cell || '').replace(/[*_`~()]/g, '').trim()));
+                            const tds = headers.map((_, colIdx) => {
+                                const cellRaw = row[colIdx] ?? '';
+                                const cellPlain = String(cellRaw).replace(/[*_`~()]/g, '').trim();
+                                let cellHtml;
+                                if (/^(?:tama|correct|✅|✓)$/i.test(cellPlain)) {
+                                    cellHtml = `<span class="inline-block px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase tracking-wider">${escapeHTML(cellPlain)}</span>`;
+                                } else if (/^(?:ekis|mali|wrong|❌|✗)$/i.test(cellPlain)) {
+                                    cellHtml = `<span class="inline-block px-1.5 py-0.5 rounded-md bg-rose-50 text-rose-600 text-[10px] font-extrabold">${escapeHTML(cellPlain)}</span>`;
+                                } else {
+                                    cellHtml = formatInlineMd(cellRaw);
+                                }
+                                return `<td class="px-2.5 py-2 align-top leading-snug ${aligns[colIdx] || 'text-left'}">${cellHtml}</td>`;
+                            }).join('');
+                            return `<tr class="${isCorrectRow ? 'bg-emerald-50/70' : ''}">${tds}</tr>`;
+                        }).join('');
+
+                        htmlBlocks.push(`
+                        <div class="my-2.5 overflow-x-auto rounded-xl border border-purple-200 bg-white shadow-sm">
+                            <table class="w-full text-left border-collapse text-xs">
+                                <thead>
+                                    <tr class="bg-purple-100/80 border-b border-purple-200">${headHtml}</tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-200">${rowsHtml}</tbody>
+                            </table>
+                        </div>`);
+                    }
+                    continue;
+                }
+
+                // Markdown Headings (# .. ####)
+                const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+                if (headingMatch) {
+                    flushPara();
+                    const level = headingMatch[1].length;
+                    const hCls = level <= 2
+                        ? 'text-sm sm:text-base font-black text-purple-950 mt-2.5 mb-1 border-b border-purple-200/70 pb-1'
+                        : 'text-xs sm:text-sm font-black text-purple-900 mt-2.5 mb-1';
+                    htmlBlocks.push(`<h4 class="${hCls}">${formatInlineMd(headingMatch[2])}</h4>`);
+                    continue;
+                }
+
+                // Blockquote (> ...)
+                const quoteMatch = line.match(/^\s*>\s?(.*)$/);
+                if (quoteMatch) {
+                    flushPara();
+                    htmlBlocks.push(`<blockquote class="pl-3 py-1 my-1 border-l-2 border-purple-300 bg-purple-50/90 rounded-r-lg text-xs sm:text-sm text-purple-900 leading-relaxed">${formatInlineMd(quoteMatch[1])}</blockquote>`);
+                    continue;
+                }
+
+                // Bullet List (*, -, •)
                 const bulletMatch = line.match(/^\s*(?:[-•*]|\u2022)\s+(.+)$/);
                 if (bulletMatch) {
                     flushPara();
                     htmlBlocks.push(`<div class="flex items-start gap-2 pl-1.5 leading-relaxed"><span class="text-purple-600 font-black shrink-0 mt-0.5">•</span><div class="flex-1 min-w-0">${formatInlineMd(bulletMatch[1])}</div></div>`);
                     continue;
                 }
+
+                // Numbered List (1., 2., ...)
                 const numMatch = line.match(/^\s*(\d+)\.\s+(.+)$/);
                 if (numMatch) {
                     flushPara();
                     htmlBlocks.push(`<div class="flex items-start gap-2 pl-1.5 leading-relaxed"><span class="text-purple-700 font-extrabold font-mono text-xs shrink-0 mt-0.5">${numMatch[1]}.</span><div class="flex-1 min-w-0">${formatInlineMd(numMatch[2])}</div></div>`);
                     continue;
                 }
+
                 paraBuf.push(trimmed);
             }
             flushPara();
@@ -5617,6 +5845,491 @@ Rules:
                 badge.textContent = '✓ Auto-saved';
                 badge.classList.remove('opacity-0');
             }
+        };
+
+        // --- RICH GEMINI PASTE (TABLES + MARKDOWN + COMPRESSED IMAGES) & LIGHTBOX ---
+        function isTinyOrChromeImage(imgEl, src) {
+            const s = String(src || '').toLowerCase();
+            if (!s) return true;
+            if (/gemini_sparkle|sparkle|favicon|avatar|googleusercontent\.com\/a\/|gstatic\.com\/lamda\/images/i.test(s)) return true;
+            const w = Number(imgEl.getAttribute && imgEl.getAttribute('width')) || 0;
+            const h = Number(imgEl.getAttribute && imgEl.getAttribute('height')) || 0;
+            if ((w > 0 && w <= 28) || (h > 0 && h <= 28)) return true;
+            return false;
+        }
+
+        function convertRichHtmlToNotesMarkdown(htmlStr) {
+            if (!htmlStr || typeof DOMParser === 'undefined') return { markdown: '', images: [] };
+            const doc = new DOMParser().parseFromString(htmlStr, 'text/html');
+            const body = doc.body;
+            if (!body) return { markdown: '', images: [] };
+
+            // Step 1: Recover KaTeX / MathML LaTeX annotations BEFORE stripping aria-hidden visual clones
+            body.querySelectorAll('.katex, math').forEach(mathEl => {
+                const ann = mathEl.querySelector('annotation[encoding="application/x-tex"], annotation');
+                if (ann && ann.textContent && ann.textContent.trim()) {
+                    const isDisplay = Boolean(mathEl.closest('.katex-display'));
+                    const tex = ann.textContent.trim();
+                    const repl = doc.createTextNode(isDisplay ? `\n\n$$${tex}$$\n\n` : `$${tex}$`);
+                    if (mathEl.parentNode) mathEl.parentNode.replaceChild(repl, mathEl);
+                }
+            });
+
+            // Step 2: Strip Gemini/web UI chrome that shouldn't pollute study notes
+            body.querySelectorAll('script, style, noscript, svg, button, mat-icon, [role="button"], .code-block-decoration, .table-footer').forEach(el => el.remove());
+
+            const extractedImages = [];
+
+            const cleanInline = (txt) => String(txt || '').replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ');
+
+            const walkNode = (node, listDepth = 0) => {
+                if (!node) return '';
+                if (node.nodeType === 3) { // TEXT_NODE
+                    return node.nodeValue || '';
+                }
+                if (node.nodeType !== 1) return ''; // ELEMENT_NODE
+                const tag = (node.tagName || '').toUpperCase();
+                if (node.getAttribute && node.getAttribute('aria-hidden') === 'true' && tag !== 'IMG') return '';
+
+                if (tag === 'BR') return '\n';
+                if (tag === 'HR') return '\n\n---\n\n';
+
+                if (tag === 'IMG') {
+                    const src = (node.getAttribute('src') || '').trim();
+                    if (isTinyOrChromeImage(node, src)) return '';
+                    const alt = (node.getAttribute('alt') || 'Graph').trim().replace(/[\[\]()]/g, '') || 'Graph';
+                    const idx = extractedImages.length;
+                    extractedImages.push({ src, alt });
+                    return `\n\n@@PENDING_IMG_${idx}@@\n\n`;
+                }
+
+                if (tag === 'PRE') {
+                    const codeText = (node.textContent || '').replace(/^\n+|\n+$/g, '');
+                    return codeText ? `\n\n\`\`\`\n${codeText}\n\`\`\`\n\n` : '';
+                }
+
+                if (tag === 'CODE') {
+                    const inner = (node.textContent || '').trim();
+                    return inner ? `\`${inner}\`` : '';
+                }
+
+                if (tag === 'TABLE') {
+                    const trEls = Array.from(node.querySelectorAll('tr'));
+                    if (trEls.length === 0) return '';
+                    const rows = trEls.map(tr =>
+                        Array.from(tr.children)
+                            .filter(c => c.tagName === 'TH' || c.tagName === 'TD')
+                            .map(cell => {
+                                const rawCell = Array.from(cell.childNodes).map(n => walkNode(n, listDepth)).join('');
+                                return rawCell.replace(/\r?\n+/g, ' ').replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
+                            })
+                    ).filter(r => r.length > 0);
+                    if (rows.length === 0) return '';
+                    const colCount = Math.max(...rows.map(r => r.length));
+                    const padRow = (r) => {
+                        const out = [...r];
+                        while (out.length < colCount) out.push('');
+                        return `| ${out.join(' | ')} |`;
+                    };
+                    const headerRow = padRow(rows[0]);
+                    const sepRow = `| ${Array(colCount).fill('---').join(' | ')} |`;
+                    const bodyRows = rows.slice(1).map(padRow);
+                    return `\n\n${[headerRow, sepRow, ...bodyRows].join('\n')}\n\n`;
+                }
+
+                if (tag === 'UL' || tag === 'OL') {
+                    const items = Array.from(node.children).filter(c => c.tagName === 'LI');
+                    const lines = items.map((li, idx) => {
+                        const prefix = tag === 'OL' ? `${idx + 1}. ` : '* ';
+                        const inner = Array.from(li.childNodes).map(n => walkNode(n, listDepth + 1)).join('').replace(/\n{2,}/g, '\n').trim();
+                        return inner ? `${prefix}${inner}` : '';
+                    }).filter(Boolean);
+                    return lines.length > 0 ? `\n\n${lines.join('\n')}\n\n` : '';
+                }
+
+                const inner = Array.from(node.childNodes).map(n => walkNode(n, listDepth)).join('');
+
+                if (/^H[1-6]$/.test(tag)) {
+                    const txt = cleanInline(inner).trim();
+                    if (!txt) return '';
+                    const hashes = (tag === 'H1' || tag === 'H2') ? '##' : '###';
+                    return `\n\n${hashes} ${txt}\n\n`;
+                }
+                if (tag === 'STRONG' || tag === 'B') {
+                    const trimmed = inner.trim();
+                    if (!trimmed) return inner;
+                    const lead = /^\s/.test(inner) ? ' ' : '';
+                    const trail = /\s$/.test(inner) ? ' ' : '';
+                    return `${lead}**${trimmed}**${trail}`;
+                }
+                if (tag === 'EM' || tag === 'I') {
+                    const trimmed = inner.trim();
+                    if (!trimmed) return inner;
+                    const lead = /^\s/.test(inner) ? ' ' : '';
+                    const trail = /\s$/.test(inner) ? ' ' : '';
+                    return `${lead}*${trimmed}*${trail}`;
+                }
+                if (tag === 'BLOCKQUOTE') {
+                    const quoted = inner.trim().split(/\r?\n/).map(l => `> ${l.trim()}`).join('\n');
+                    return quoted ? `\n\n${quoted}\n\n` : '';
+                }
+                if (tag === 'P' || tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE') {
+                    const trimmed = inner.trim();
+                    return trimmed ? `\n\n${trimmed}\n\n` : '';
+                }
+                return inner;
+            };
+
+            let md = walkNode(body, 0)
+                .replace(/\r\n/g, '\n')
+                .replace(/[ \t]+\n/g, '\n')
+                .replace(/\n{3,}/g, '\n\n')
+                .trim();
+
+            return { markdown: md, images: extractedImages };
+        }
+
+        function compressNoteImageSource(source) {
+            return new Promise((resolve, reject) => {
+                const loadIntoImage = (imgUrl, revokeAfter = false) => {
+                    const img = new Image();
+                    if (/^https?:\/\//i.test(imgUrl)) img.crossOrigin = 'anonymous';
+                    img.onload = () => {
+                        try {
+                            const origW = img.naturalWidth || img.width || 1;
+                            const origH = img.naturalHeight || img.height || 1;
+                            const encodeAt = (maxDim, mime, quality) => {
+                                const scale = Math.min(1, maxDim / Math.max(origW, origH));
+                                const w = Math.max(1, Math.round(origW * scale));
+                                const h = Math.max(1, Math.round(origH * scale));
+                                const canvas = document.createElement('canvas');
+                                canvas.width = w;
+                                canvas.height = h;
+                                const ctx = canvas.getContext('2d');
+                                if (!ctx) throw new Error('Canvas unavailable');
+                                // Crisp white backing so transparent dark-ink graphs stay readable everywhere
+                                ctx.fillStyle = '#ffffff';
+                                ctx.fillRect(0, 0, w, h);
+                                ctx.drawImage(img, 0, 0, w, h);
+                                return canvas.toDataURL(mime, quality);
+                            };
+
+                            // Try WebP first (best size/sharpness for charts), fall back to JPEG if browser returns PNG
+                            let mime = 'image/webp';
+                            let out = encodeAt(960, mime, 0.80);
+                            if (!out.startsWith('data:image/webp')) {
+                                mime = 'image/jpeg';
+                                out = encodeAt(960, mime, 0.80);
+                            }
+                            if (out.length > 125000) out = encodeAt(860, mime, 0.68);
+                            if (out.length > 135000) out = encodeAt(720, mime, 0.56);
+                            if (out.length > 145000) out = encodeAt(600, 'image/jpeg', 0.50);
+
+                            if (revokeAfter) URL.revokeObjectURL(imgUrl);
+                            resolve({ dataUrl: out, kb: Math.max(1, Math.round((out.length * 0.75) / 1024)) });
+                        } catch (err) {
+                            if (revokeAfter) URL.revokeObjectURL(imgUrl);
+                            reject(err);
+                        }
+                    };
+                    img.onerror = () => {
+                        if (revokeAfter) URL.revokeObjectURL(imgUrl);
+                        reject(new Error('Image load/CORS failed'));
+                    };
+                    img.src = imgUrl;
+                };
+
+                if (typeof source === 'string') {
+                    loadIntoImage(source, false);
+                } else if (source instanceof Blob) {
+                    const objUrl = URL.createObjectURL(source);
+                    loadIntoImage(objUrl, true);
+                } else {
+                    reject(new Error('Unsupported image source'));
+                }
+            });
+        }
+
+        async function tryEmbedExternalImageUrl(url) {
+            const s = String(url || '').trim();
+            if (!s) return null;
+            if (s.startsWith('data:image/')) {
+                try { return await compressNoteImageSource(s); } catch (e) { return null; }
+            }
+            // Attempt fetch -> Blob -> canvas compress (works for CORS-open URLs and same-origin blobs)
+            try {
+                const resp = await fetch(s, { mode: 'cors' });
+                if (resp.ok) {
+                    const blob = await resp.blob();
+                    if (blob && blob.type && blob.type.startsWith('image/')) {
+                        return await compressNoteImageSource(blob);
+                    }
+                }
+            } catch (e) {}
+            // Secondary fallback: <img crossOrigin="anonymous">
+            try {
+                return await compressNoteImageSource(s);
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function insertTextIntoNotesEditor(termId, textToInsert, extraNoteImages = null, opts = {}) {
+            const term = state.terms.find(t => t.id === termId);
+            if (!term) return;
+            const ta = document.getElementById(`exp-manual-textarea-${termId}`);
+            const curVal = ta ? ta.value : (term.explanation || '');
+            let nextVal = curVal;
+            let newCaret = curVal.length;
+
+            if (opts.replaceFirstPlaceholder && (!ta || ta.selectionStart === ta.selectionEnd) && /\[image\]/i.test(curVal)) {
+                const matchIdx = curVal.search(/\[image\]/i);
+                const matchLen = (curVal.match(/\[image\]/i) || ['[image]'])[0].length;
+                nextVal = curVal.slice(0, matchIdx) + textToInsert.trim() + curVal.slice(matchIdx + matchLen);
+                newCaret = matchIdx + textToInsert.trim().length;
+            } else if (ta) {
+                const start = typeof ta.selectionStart === 'number' ? ta.selectionStart : curVal.length;
+                const end = typeof ta.selectionEnd === 'number' ? ta.selectionEnd : curVal.length;
+                nextVal = curVal.slice(0, start) + textToInsert + curVal.slice(end);
+                newCaret = start + textToInsert.length;
+            } else {
+                nextVal = curVal ? `${curVal}\n${textToInsert}` : textToInsert;
+                newCaret = nextVal.length;
+            }
+
+            const updates = { explanation: nextVal };
+            if (extraNoteImages && Object.keys(extraNoteImages).length > 0) {
+                updates.noteImages = { ...(term.noteImages || {}), ...extraNoteImages };
+            }
+            updateTerm(termId, updates);
+
+            if (ta) {
+                ta.value = nextVal;
+                try { ta.setSelectionRange(newCaret, newCaret); } catch (e) {}
+            }
+            const badge = document.getElementById(`exp-autosave-${termId}`);
+            if (badge) {
+                badge.textContent = '✓ Auto-saved';
+                badge.classList.remove('opacity-0');
+            }
+            if (extraNoteImages && Object.keys(extraNoteImages).length > 0) {
+                renderApp();
+                setTimeout(() => {
+                    const freshTa = document.getElementById(`exp-manual-textarea-${termId}`);
+                    if (freshTa) {
+                        freshTa.focus();
+                        try { freshTa.setSelectionRange(newCaret, newCaret); } catch (e) {}
+                    }
+                }, 20);
+            }
+        }
+
+        async function embedImageBlobsIntoNote(termId, blobs, defaultAlt = 'Graph') {
+            const term = state.terms.find(t => t.id === termId);
+            if (!term || !blobs || blobs.length === 0) return;
+            const existingCount = term.noteImages ? Object.keys(term.noteImages).length : 0;
+            const remainingSlots = Math.max(0, 8 - existingCount);
+            if (remainingSlots === 0) {
+                showToast("Max 8 images per card reached — delete an old image first.", "error");
+                return;
+            }
+            const toProcess = blobs.slice(0, remainingSlots);
+            const newImagesMap = {};
+            const tokens = [];
+            let totalKb = 0;
+
+            for (const blob of toProcess) {
+                try {
+                    const { dataUrl, kb } = await compressNoteImageSource(blob);
+                    const imgId = `img_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+                    newImagesMap[imgId] = dataUrl;
+                    tokens.push(`![${defaultAlt}](noteimg:${imgId})`);
+                    totalKb += kb;
+                } catch (err) {
+                    console.warn('Failed to compress pasted note image:', err);
+                }
+            }
+
+            if (tokens.length === 0) {
+                showToast("Hindi mabasa yung image — subukan i-Copy Image ulit o gamitin ang + Image button.", "error");
+                return;
+            }
+
+            const singleToken = tokens.length === 1;
+            const insertion = singleToken ? `\n${tokens[0]}\n` : `\n${tokens.join('\n')}\n`;
+            insertTextIntoNotesEditor(termId, insertion, newImagesMap, { replaceFirstPlaceholder: singleToken });
+            showToast(`🖼️ ${tokens.length} image${tokens.length > 1 ? 's' : ''} embedded & synced (${totalKb} KB)!`);
+        }
+
+        window.handleNotesPaste = async (termId, event) => {
+            if (!event || !event.clipboardData) return;
+            const cd = event.clipboardData;
+            const plainText = cd.getData('text/plain') || '';
+            const htmlText = cd.getData('text/html') || '';
+            const imageBlobs = [];
+
+            if (cd.items) {
+                for (let i = 0; i < cd.items.length; i++) {
+                    const it = cd.items[i];
+                    if (it && it.type && it.type.startsWith('image/')) {
+                        const f = it.getAsFile();
+                        if (f) imageBlobs.push(f);
+                    }
+                }
+            }
+
+            // Case 1: Pure Image Paste (e.g. Right-click Gemini graph -> Copy Image, or Win+Shift+S snip!)
+            if (imageBlobs.length > 0 && !plainText.trim()) {
+                event.preventDefault();
+                await embedImageBlobsIntoNote(termId, imageBlobs, 'Graph');
+                return;
+            }
+
+            // Case 2: Rich HTML Paste (e.g. Drag-select Gemini response with tables/bold/headings/images -> Ctrl+C -> Ctrl+V)
+            const hasRichHtmlTags = Boolean(htmlText && /<(?:table|img|h[1-6]|strong|b|em|i|ul|ol|hr|blockquote|code|pre)\b/i.test(htmlText));
+            const plainAlreadyMarkdown = Boolean(
+                plainText &&
+                (/(?:^|\n)\s*#{1,4}\s+/.test(plainText) ||
+                 /(?:^|\n)\s*\|.+\|\s*\n\s*\|?(?:\s*:?-{2,}:?\s*\|)+/.test(plainText) ||
+                 /\*\*[^*\n]+\*\*/.test(plainText))
+            );
+            const htmlHasImgOrTable = Boolean(htmlText && /<(?:img|table)\b/i.test(htmlText));
+
+            if (hasRichHtmlTags && (!plainAlreadyMarkdown || htmlHasImgOrTable)) {
+                event.preventDefault();
+                const { markdown, images } = convertRichHtmlToNotesMarkdown(htmlText);
+                if (!markdown && imageBlobs.length > 0) {
+                    await embedImageBlobsIntoNote(termId, imageBlobs, 'Graph');
+                    return;
+                }
+
+                let finalMd = markdown || plainText;
+                const newImagesMap = {};
+                let embeddedCount = 0;
+                let blockedCount = 0;
+                const term = state.terms.find(t => t.id === termId);
+                let remainingSlots = Math.max(0, 8 - (term && term.noteImages ? Object.keys(term.noteImages).length : 0));
+
+                for (let idx = 0; idx < images.length; idx++) {
+                    const imgInfo = images[idx];
+                    const token = `@@PENDING_IMG_${idx}@@`;
+                    let compressed = null;
+                    if (remainingSlots > 0) {
+                        compressed = await tryEmbedExternalImageUrl(imgInfo.src);
+                        if (!compressed && imageBlobs[idx]) {
+                            try { compressed = await compressNoteImageSource(imageBlobs[idx]); } catch (e) {}
+                        }
+                    }
+                    if (compressed && compressed.dataUrl) {
+                        const imgId = `img_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 5)}`;
+                        newImagesMap[imgId] = compressed.dataUrl;
+                        remainingSlots--;
+                        embeddedCount++;
+                        finalMd = finalMd.replace(token, `![${imgInfo.alt || 'Graph'}](noteimg:${imgId})`);
+                    } else {
+                        blockedCount++;
+                        finalMd = finalMd.replace(token, `[image]`);
+                    }
+                }
+
+                insertTextIntoNotesEditor(termId, finalMd, embeddedCount > 0 ? newImagesMap : null);
+
+                if (embeddedCount > 0 && blockedCount === 0) {
+                    showToast(`✨ Gemini notes, format & ${embeddedCount} image${embeddedCount > 1 ? 's' : ''} pasted!`);
+                } else if (blockedCount > 0) {
+                    showToast(`✅ Text & table pasted! Right-click graph sa Gemini → Copy image → Ctrl+V dito para ma-embed sa [image].`);
+                } else {
+                    showToast(`✨ Formatted Gemini notes pasted & auto-saved!`);
+                }
+                return;
+            }
+
+            // Case 3: Plain Markdown Paste (e.g. Gemini's built-in Copy Response button) -> let browser paste cleanly!
+            // If it also carried a companion clipboard image, attach it into [image] right after default paste completes.
+            if (imageBlobs.length > 0) {
+                setTimeout(() => embedImageBlobsIntoNote(termId, imageBlobs, 'Graph'), 40);
+            }
+        };
+
+        window.handleNoteImageFileUpload = async (termId, inputEl) => {
+            if (!inputEl || !inputEl.files || inputEl.files.length === 0) return;
+            const files = Array.from(inputEl.files).filter(f => f && f.type && f.type.startsWith('image/'));
+            inputEl.value = '';
+            if (files.length === 0) return;
+            await embedImageBlobsIntoNote(termId, files, 'Graph');
+        };
+
+        window.pasteImageFromClipboardBtn = async (termId, event) => {
+            if (event) event.stopPropagation();
+            if (!navigator.clipboard || !navigator.clipboard.read) {
+                showToast("Tip: Click sa notes box tapos pindutin ang Ctrl+V (o gamitin ang + Image button sa CP)!", "error");
+                return;
+            }
+            try {
+                const clipItems = await navigator.clipboard.read();
+                const blobs = [];
+                for (const item of clipItems) {
+                    const imgType = (item.types || []).find(t => t.startsWith('image/'));
+                    if (imgType) {
+                        blobs.push(await item.getType(imgType));
+                    }
+                }
+                if (blobs.length === 0) {
+                    showToast("Walang image sa clipboard — right-click muna sa graph sa Gemini → Copy image!", "error");
+                    return;
+                }
+                await embedImageBlobsIntoNote(termId, blobs, 'Graph');
+            } catch (e) {
+                showToast("Tip: Click sa notes box tapos press Ctrl+V para ma-paste yung copied image!");
+            }
+        };
+
+        window.insertNoteImageToken = (termId, imgId, event) => {
+            if (event) event.stopPropagation();
+            insertTextIntoNotesEditor(termId, `\n![Graph](noteimg:${imgId})\n`, null, { replaceFirstPlaceholder: true });
+            showToast("🖼️ Image reference inserted into notes!");
+        };
+
+        window.deleteNoteImage = (termId, imgId, event) => {
+            if (event) event.stopPropagation();
+            const term = state.terms.find(t => t.id === termId);
+            if (!term || !term.noteImages || !term.noteImages[imgId]) return;
+            const nextImages = { ...term.noteImages };
+            delete nextImages[imgId];
+            const escapedId = imgId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const nextExp = String(term.explanation || '').replace(new RegExp(`\\n?!\\[[^\\]]*\\]\\(noteimg:${escapedId}\\)\\n?`, 'g'), '\n').trim();
+            updateTerm(termId, {
+                explanation: nextExp,
+                noteImages: Object.keys(nextImages).length > 0 ? nextImages : null
+            });
+            renderApp();
+            showToast("🗑️ Image removed from note.");
+        };
+
+        window.closeNoteImageLightbox = () => {
+            const existing = document.getElementById('note-image-lightbox-overlay');
+            if (existing) existing.remove();
+        };
+
+        window.openNoteImageLightbox = (src, event) => {
+            if (event) event.stopPropagation();
+            if (!src) return;
+            window.closeNoteImageLightbox();
+            const overlay = document.createElement('div');
+            overlay.id = 'note-image-lightbox-overlay';
+            overlay.className = 'fixed inset-0 z-[9999] bg-slate-900/90 backdrop-blur-sm flex items-center justify-center p-4 fade-in cursor-zoom-out';
+            overlay.onclick = () => window.closeNoteImageLightbox();
+            overlay.innerHTML = `
+                <div class="relative max-w-4xl w-full max-h-[90vh] flex flex-col items-center" onclick="event.stopPropagation()">
+                    <button type="button" onclick="window.closeNoteImageLightbox()" class="self-end mb-2 px-3 py-1.5 rounded-xl bg-white/95 hover:bg-white text-slate-900 text-xs font-black shadow-lg flex items-center gap-1 cursor-pointer">
+                        <i class="ph-bold ph-x text-sm"></i> Close
+                    </button>
+                    <div class="rounded-2xl overflow-hidden border-2 border-white/20 shadow-2xl note-img-surface max-h-[82vh] overflow-auto">
+                        <img src="${escapeHTML(src)}" alt="Zoomed Note Image" class="max-w-full max-h-[80vh] object-contain note-img-surface block" />
+                    </div>
+                </div>
+            `;
+            document.body.appendChild(overlay);
         };
 
         window.generateKeywordsAndExplanation = async (termId, customInstruction = '') => {
@@ -6073,6 +6786,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
 
         function localCleanForTTS(raw) {
             let s = normalizeLatexText(raw || '');
+            s = s.replace(/!\[[^\]]*\]\([^)]+\)/g, ' ').replace(/\[image\]/gi, ' ');
+            s = s.replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?\s*$/gm, ' ');
+            s = s.replace(/^\s*#{1,4}\s+/gm, '');
             s = s.replace(/^\s*\d+\.\s*/, '');
             s = s.replace(/\[Choices\]:?/gi, ' ').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*\n]+)\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/---+/g, '. ');
             s = s.replace(/\$\$|\$|\\\(|\\\)|\\\[|\\\]/g, ' ');
@@ -9694,6 +10410,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
         // --- STREAMING_CHUNK:Keyboard Shortcuts ---
         document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && document.getElementById('note-image-lightbox-overlay')) {
+                e.preventDefault();
+                window.closeNoteImageLightbox();
+                return;
+            }
             // Ignore keypresses if the user is typing in an input or textarea or Close-Eye Mode is handling keys
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
             if (typeof closeEyeState !== 'undefined' && closeEyeState.active) return;
@@ -11294,7 +12015,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     >${escapeHTML(t.erroneousNote || '')}</textarea>
                                 </div>
                                 ` : ''}
-                                ${t.explanation ? `<div class="text-xs text-purple-800 bg-purple-50 px-2.5 py-1.5 rounded-lg border border-purple-100 line-clamp-3 whitespace-pre-wrap"><i class="ph-fill ph-sparkle text-purple-600 mr-1"></i>${renderFormattedNotesHtml(t.explanation)}</div>` : ''}
+                                ${t.explanation ? `<div class="text-xs text-purple-800 bg-purple-50 px-2.5 py-1.5 rounded-lg border border-purple-100 line-clamp-3"><i class="ph-fill ph-sparkle text-purple-600 mr-1"></i>${renderFormattedNotesHtml(t.explanation, t.noteImages, { compact: true })}</div>` : ''}
                             </div>
                         </div>
                         <div class="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
@@ -14814,7 +15535,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             ${isCommunityTry ? (currentCard.explanation ? `
                             <div class="p-4 bg-purple-50/90 border border-purple-200 rounded-2xl text-left space-y-2 fade-in">
                                 <span class="text-[10px] font-black text-purple-700 uppercase tracking-widest flex items-center gap-1"><i class="ph-fill ph-sparkle"></i> Author's Notes</span>
-                                <div class="text-sm font-medium text-purple-950 leading-relaxed break-words">${renderFormattedNotesHtml(currentCard.explanation)}</div>
+                                <div class="text-sm font-medium text-purple-950 leading-relaxed break-words">${renderFormattedNotesHtml(currentCard.explanation, currentCard.noteImages)}</div>
                             </div>
                             ` : '') : (!state.showKeywordsExp ? (Boolean(currentCard.explanation && String(currentCard.explanation).trim()) ? `
                             <div class="flex items-center gap-2">
@@ -14893,17 +15614,61 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                             class="w-full px-2.5 py-2 text-xs font-bold text-purple-950 bg-white border border-purple-200 rounded-xl focus:ring-2 focus:ring-purple-400 outline-none"
                                         />
                                     </div>
+                                    <div class="flex items-center justify-between gap-2 flex-wrap pt-0.5">
+                                        <span class="text-[10px] font-bold text-purple-700">✨ Ctrl+V direktang Gemini chat, tables &amp; graphs!</span>
+                                        <div class="flex items-center gap-1.5">
+                                            <button
+                                                type="button"
+                                                onclick="window.pasteImageFromClipboardBtn('${currentCard.id}', event)"
+                                                class="px-2 py-1 rounded-lg text-[10px] font-extrabold bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 flex items-center gap-1 transition-colors"
+                                                title="Paste copied image/graph from clipboard (auto-replaces [image]!)"
+                                            >
+                                                <i class="ph-bold ph-clipboard-text text-xs"></i> Paste Img
+                                            </button>
+                                            <label
+                                                class="px-2 py-1 rounded-lg text-[10px] font-extrabold bg-purple-100 hover:bg-purple-200 text-purple-800 border border-purple-200 flex items-center gap-1 cursor-pointer transition-colors"
+                                                title="Upload graph / screenshot from PC or phone gallery"
+                                            >
+                                                <i class="ph-bold ph-image-square text-xs"></i> + Image
+                                                <input type="file" accept="image/*" multiple class="hidden" onchange="window.handleNoteImageFileUpload('${currentCard.id}', this)" />
+                                            </label>
+                                        </div>
+                                    </div>
                                     <textarea
                                         id="exp-manual-textarea-${currentCard.id}"
-                                        rows="6"
-                                        placeholder="I-type o i-paste dito ang sariling notes/explanation mo (supports **bold**, *italic*, bullets -, (Tama), at LaTeX $...$) — auto-saved!"
+                                        rows="7"
+                                        placeholder="I-Ctrl+V dito direkta ang Gemini chat (supports headings ###, tables |...|, **bold**, *italic*, bullets, LaTeX $...$, at Ctrl+V images!) — auto-saved!"
                                         oninput="window.handleExplanationAutoSave('${currentCard.id}', this.value)"
+                                        onpaste="window.handleNotesPaste('${currentCard.id}', event)"
                                         class="w-full p-2.5 text-sm font-medium text-purple-950 bg-white border border-purple-300 rounded-xl focus:ring-2 focus:ring-purple-400 outline-none resize-y leading-relaxed font-mono"
                                     >${escapeHTML(normalizeLatexText(currentCard.explanation || ''))}</textarea>
+                                    ${currentCard.noteImages && Object.keys(currentCard.noteImages).length > 0 ? `
+                                    <div class="p-2 rounded-xl bg-white border border-purple-200 space-y-1.5">
+                                        <span class="text-[10px] font-black uppercase tracking-wider text-purple-700 block">🖼️ Attached Images (${Object.keys(currentCard.noteImages).length}/8):</span>
+                                        <div class="flex flex-wrap gap-2">
+                                            ${Object.entries(currentCard.noteImages).map(([imgId, dataUrl], idx) => {
+                                                const kb = Math.max(1, Math.round((String(dataUrl || '').length * 0.75) / 1024));
+                                                return `
+                                                <div class="flex items-center gap-1.5 p-1 rounded-lg border border-purple-200 bg-purple-50">
+                                                    <img src="${escapeHTML(dataUrl)}" alt="Img ${idx + 1}" onclick="window.openNoteImageLightbox(this.src, event)" class="w-10 h-10 object-cover rounded note-img-surface border border-slate-200 cursor-zoom-in" />
+                                                    <div class="text-[10px] leading-tight pr-1">
+                                                        <div class="font-black text-purple-900">Img ${idx + 1}</div>
+                                                        <div class="font-mono text-slate-500">${kb} KB</div>
+                                                        <div class="flex items-center gap-1 mt-0.5">
+                                                            <button type="button" onclick="window.insertNoteImageToken('${currentCard.id}', '${imgId}', event)" class="text-[9px] font-extrabold text-indigo-700 hover:underline">Insert</button>
+                                                            <span class="text-slate-400">•</span>
+                                                            <button type="button" onclick="window.deleteNoteImage('${currentCard.id}', '${imgId}', event)" class="text-[9px] font-extrabold text-rose-600 hover:underline">Delete</button>
+                                                        </div>
+                                                    </div>
+                                                </div>`;
+                                            }).join('')}
+                                        </div>
+                                    </div>
+                                    ` : ''}
                                 </div>
                                 ` : `
-                                <div class="w-full p-3.5 text-sm font-medium text-purple-950 bg-white/95 border border-purple-200 rounded-xl leading-relaxed break-words overflow-x-auto max-h-[28rem] overflow-y-auto custom-scrollbar">
-                                    ${renderFormattedNotesHtml(currentCard.explanation || '')}
+                                <div class="w-full p-3.5 text-sm font-medium text-purple-950 bg-white/95 border border-purple-200 rounded-xl leading-relaxed break-words overflow-x-auto max-h-[30rem] overflow-y-auto custom-scrollbar">
+                                    ${renderFormattedNotesHtml(currentCard.explanation || '', currentCard.noteImages)}
                                 </div>
                                 `}
 
