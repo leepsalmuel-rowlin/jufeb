@@ -417,6 +417,13 @@
             hudStakesMode: 'stakes', // 'stakes' (Pre-Answer Stakes) | 'clean' (Clean Exam / Post-Reveal Only)
             queueMode: 'smart', // 'smart' (Warm-Up + Interleaved Leeches) | 'leeches' (Highest Leech Rating -> Lowest) | 'random'
             showExactLeechTiers: false, // Ephemeral toggle on Daily Review Load Queue to expand >6 distinct miss counts
+            autoSpreadOverdue: true, // Automatically spread accidental leftover overdue reviews (< todayStart) on new day
+            spreadDays: 5, // 3 | 5 | 7 days
+            spreadStrategy: 'balance', // 'balance' (water-fill lightest days) | 'even' (equal split per day)
+            spreadIncludeToday: false, // Manual Spread modal: false = Clear Tonight (start Tomorrow), true = Include Today
+            lastAutoSpreadDate: '', // Local YYYY-MM-DD of last auto-spread so it triggers at most once per day
+            showSpreadModal: false,
+            lastSpreadUndo: null, // Ephemeral undo snapshot { ts, label, count, prevDates, prevSpreadAt }
             weeklyTargets: { 0: 120, 1: 80, 2: 80, 3: 80, 4: 80, 5: 80, 6: 50 }, // Sun(0)..Sat(6) adaptive daily targets
             weeklyWaveAvgGoal: 200, // Desired daily average total cards/day across the week (e.g., 200/d = 1,400/wk)
             weeklyNewCardsGoal: 200, // Desired weekly new cards tried (graduatedDate-based)
@@ -797,6 +804,10 @@
                         explanation: lt.explanation || ct.explanation || '',
                         taglishSimplified: lt.taglishSimplified || ct.taglishSimplified || null
                     };
+                    if ((Number(ct.spreadAt) || 0) > (Number(lt.spreadAt) || 0) && (Number(ct.spreadAt) || 0) > lRevTs) {
+                        mergedCard.nextReviewDate = ct.nextReviewDate;
+                        mergedCard.spreadAt = ct.spreadAt;
+                    }
                     if (mergedNoteImages && Object.keys(mergedNoteImages).length > 0) mergedCard.noteImages = mergedNoteImages;
                     merged.push(mergedCard);
                 } else {
@@ -804,6 +815,11 @@
                     const outCard = { ...ct };
                     if (lt.ttsScriptOrig && !outCard.ttsScriptOrig) outCard.ttsScriptOrig = lt.ttsScriptOrig;
                     if (lt.ttsScriptTaglish && !outCard.ttsScriptTaglish) outCard.ttsScriptTaglish = lt.ttsScriptTaglish;
+                    if (localHasUnsyncedChanges && (Number(lt.spreadAt) || 0) > (Number(ct.spreadAt) || 0) && (Number(lt.spreadAt) || 0) > cRevTs) {
+                        outCard.nextReviewDate = lt.nextReviewDate;
+                        outCard.spreadAt = lt.spreadAt;
+                        localHadNewer = true;
+                    }
                     if (localHasUnsyncedChanges && lt.explanation && !outCard.explanation) {
                         outCard.explanation = lt.explanation;
                         localHadNewer = true;
@@ -918,6 +934,10 @@
                     if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
                     if (typeof tp.reviewSize === 'number' && tp.reviewSize >= 0) state.reviewSize = tp.reviewSize;
                     if (typeof tp.intakeSize === 'number' && tp.intakeSize > 0) state.intakeSize = tp.intakeSize;
+                    if (typeof tp.autoSpreadOverdue === 'boolean') state.autoSpreadOverdue = tp.autoSpreadOverdue;
+                    if ([3, 5, 7].includes(Number(tp.spreadDays))) state.spreadDays = Number(tp.spreadDays);
+                    if (['balance', 'even'].includes(tp.spreadStrategy)) state.spreadStrategy = tp.spreadStrategy;
+                    if (typeof tp.lastAutoSpreadDate === 'string') state.lastAutoSpreadDate = tp.lastAutoSpreadDate;
                 } catch (e) {}
             }
             const savedGoal10k = localStorage.getItem('elementVaultGoal10k');
@@ -1158,7 +1178,11 @@
                 roadmapFreezeDaysBefore: state.roadmapFreezeDaysBefore,
                 roadmapNewRateOverride: state.roadmapNewRateOverride,
                 reviewSize: Number(state.reviewSize ?? 20),
-                intakeSize: Number(state.intakeSize || 20)
+                intakeSize: Number(state.intakeSize || 20),
+                autoSpreadOverdue: Boolean(state.autoSpreadOverdue),
+                spreadDays: [3, 5, 7].includes(Number(state.spreadDays)) ? Number(state.spreadDays) : 5,
+                spreadStrategy: ['balance', 'even'].includes(state.spreadStrategy) ? state.spreadStrategy : 'balance',
+                lastAutoSpreadDate: String(state.lastAutoSpreadDate || '')
             }));
             safeLocalStorageSet('elementVaultGoal10k', JSON.stringify({
                 config: state.goal10kConfig || DEFAULT_GOAL10K_CONFIG,
@@ -1327,6 +1351,7 @@
             if (!userId || !db || state.sessionConflict) return;
             const docRef = doc(db, 'artifacts', appId, 'users', userId, 'appData', 'vault');
             let shouldPushMergedVault = false;
+            let cloudSyncReadyForAutoSpread = false;
             try {
                 const snap = await getDoc(docRef);
                 if (snap.exists()) {
@@ -1435,6 +1460,12 @@
                         if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
                         if (typeof tp.reviewSize === 'number' && tp.reviewSize >= 0) state.reviewSize = tp.reviewSize;
                         if (typeof tp.intakeSize === 'number' && tp.intakeSize > 0) state.intakeSize = tp.intakeSize;
+                        if (typeof tp.autoSpreadOverdue === 'boolean') state.autoSpreadOverdue = tp.autoSpreadOverdue;
+                        if ([3, 5, 7].includes(Number(tp.spreadDays))) state.spreadDays = Number(tp.spreadDays);
+                        if (['balance', 'even'].includes(tp.spreadStrategy)) state.spreadStrategy = tp.spreadStrategy;
+                        if (typeof tp.lastAutoSpreadDate === 'string' && tp.lastAutoSpreadDate > String(state.lastAutoSpreadDate || '')) {
+                            state.lastAutoSpreadDate = tp.lastAutoSpreadDate;
+                        }
                     }
                     if (data.goal10kPrefs && typeof data.goal10kPrefs === 'object') {
                         const gp = data.goal10kPrefs;
@@ -1505,6 +1536,7 @@
                         state.cloudSyncStatus = 'saved';
                         state.cloudSyncError = '';
                     }
+                    if (chunksLoadedOk) cloudSyncReadyForAutoSpread = true;
                 } else {
                     // Brand-new account or first upload of local vault
                     if (authUser && (!state.playerProfile.displayName || state.playerProfile.displayName === 'Engineer')) {
@@ -1513,6 +1545,7 @@
                     ensureValidActiveFolder();
                     state.cloudLastPulledAt = Date.now();
                     if (state.terms.length > 0) shouldPushMergedVault = true;
+                    cloudSyncReadyForAutoSpread = true;
                 }
                 isCloudSynced = true;
             } catch (e) {
@@ -1522,6 +1555,10 @@
             } finally {
                 if (!state.isOwnerUnlocked && state.currentView === 'topnotcher') {
                     state.currentView = 'dashboard';
+                }
+                if (cloudSyncReadyForAutoSpread && typeof checkAndRunAutoSpreadOverdue === 'function') {
+                    const didAutoSpread = checkAndRunAutoSpreadOverdue();
+                    if (didAutoSpread) shouldPushMergedVault = true;
                 }
                 state.isLoaded = true; 
                 renderApp();
@@ -1580,7 +1617,11 @@
                             roadmapFreezeDaysBefore: Number(state.roadmapFreezeDaysBefore ?? 14),
                             roadmapNewRateOverride: state.roadmapNewRateOverride ?? null,
                             reviewSize: Number(state.reviewSize ?? 20),
-                            intakeSize: Number(state.intakeSize || 20)
+                            intakeSize: Number(state.intakeSize || 20),
+                            autoSpreadOverdue: Boolean(state.autoSpreadOverdue),
+                            spreadDays: [3, 5, 7].includes(Number(state.spreadDays)) ? Number(state.spreadDays) : 5,
+                            spreadStrategy: ['balance', 'even'].includes(state.spreadStrategy) ? state.spreadStrategy : 'balance',
+                            lastAutoSpreadDate: String(state.lastAutoSpreadDate || '')
                         },
                         goal10kPrefs: {
                             config: state.goal10kConfig || DEFAULT_GOAL10K_CONFIG,
@@ -1722,6 +1763,8 @@
                 if (userId && db && !state.sessionConflict && !state.sessionData && (now - lastAutoPullTs > 15000)) {
                     lastAutoPullTs = now;
                     setupCloudSync();
+                } else if (!isFirebaseConfigured && state.isLoaded && !state.sessionData && typeof checkAndRunAutoSpreadOverdue === 'function') {
+                    if (checkAndRunAutoSpreadOverdue()) renderApp();
                 }
             }
         });
@@ -3790,6 +3833,255 @@
             if (event) event.stopPropagation();
             state.showExactLeechTiers = !state.showExactLeechTiers;
             renderApp();
+        };
+
+        // --- SMART REVIEW QUOTA SPREAD-OUT & AUTO-SPREAD OVERDUE LEFTOVERS ---
+        function getLocalDateKeyStr(ms = Date.now()) {
+            const d = new Date(ms);
+            const y = d.getFullYear();
+            const m = String(d.getMonth() + 1).padStart(2, '0');
+            const day = String(d.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        }
+
+        function getActiveDashboardDueTerms() {
+            const todayStart = getTodayStart();
+            const allowedIds = getStudyFolderIds();
+            const scoped = allowedIds ? state.terms.filter(t => allowedIds.includes(t.folderId)) : state.terms;
+            return scoped.filter(t => !t.isNew && Number.isFinite(t.nextReviewDate) && t.nextReviewDate > 0 && t.nextReviewDate <= todayStart);
+        }
+
+        function computeReviewSpreadPlan(cardsToSpread, opts = {}) {
+            const todayStart = getTodayStart();
+            const days = Math.max(1, Math.min(14, Number(opts.days) || Number(state.spreadDays) || 5));
+            const strategy = ['balance', 'even'].includes(opts.strategy) ? opts.strategy : (state.spreadStrategy || 'balance');
+            const startOffsetDays = Number(opts.startOffsetDays ?? 1);
+            const list = Array.isArray(cardsToSpread) ? cardsToSpread.filter(t => t && !t.isNew) : [];
+            const movingIdSet = new Set(list.map(t => t.id));
+
+            const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+            const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+            const buckets = [];
+
+            for (let d = 0; d < days; d++) {
+                const dayStartMs = todayStart + (startOffsetDays + d) * MS_PER_DAY;
+                const dayEndMs = dayStartMs + MS_PER_DAY;
+                const dt = new Date(dayStartMs);
+                // Count OTHER graduated cards already scheduled on this target day (so water-filling flattens true daily load!)
+                let existing = 0;
+                for (let i = 0; i < state.terms.length; i++) {
+                    const t = state.terms[i];
+                    if (!t || t.isNew || movingIdSet.has(t.id)) continue;
+                    const nr = Number(t.nextReviewDate) || 0;
+                    if (nr > 0 && (
+                        (startOffsetDays + d === 0 && nr <= todayStart) ||
+                        (nr >= dayStartMs && nr < dayEndMs)
+                    )) {
+                        existing++;
+                    }
+                }
+                buckets.push({
+                    dayStartMs,
+                    offsetDays: startOffsetDays + d,
+                    dayLabel: (startOffsetDays + d === 0) ? 'Today' : (startOffsetDays + d === 1) ? 'Tomorrow' : `${dayNames[dt.getDay()]}`,
+                    dateShort: `${monthNames[dt.getMonth()]} ${dt.getDate()}`,
+                    existing,
+                    added: 0,
+                    after: existing,
+                    l1: 0,
+                    l2: 0,
+                    l3p: 0
+                });
+            }
+
+            if (list.length === 0) {
+                return { buckets, assignments: new Map(), totalMoved: 0, l1Count: 0, l2Count: 0, l3pCount: 0 };
+            }
+
+            // Step 1: Allocate card counts per day (Balance Lightest via water-filling OR Even Split)
+            if (strategy === 'even') {
+                const base = Math.floor(list.length / days);
+                const rem = list.length % days;
+                for (let d = 0; d < days; d++) {
+                    buckets[d].added = base + (d < rem ? 1 : 0);
+                    buckets[d].after = buckets[d].existing + buckets[d].added;
+                }
+            } else {
+                for (let k = 0; k < list.length; k++) {
+                    let bestIdx = 0;
+                    let bestLoad = buckets[0].existing + buckets[0].added;
+                    for (let d = 1; d < days; d++) {
+                        const load = buckets[d].existing + buckets[d].added;
+                        if (load < bestLoad) {
+                            bestLoad = load;
+                            bestIdx = d;
+                        }
+                    }
+                    buckets[bestIdx].added++;
+                    buckets[bestIdx].after = buckets[bestIdx].existing + buckets[bestIdx].added;
+                }
+            }
+
+            // Step 2: Sort cards strictly by SRS memory urgency (L1 -> L2 -> L3 -> L4+, earliest due first, leeches first!)
+            const sorted = [...list].sort((a, b) => {
+                const lvA = Number(a.level) || 1;
+                const lvB = Number(b.level) || 1;
+                if (lvA !== lvB) return lvA - lvB;
+                const dtDiff = (Number(a.nextReviewDate) || 0) - (Number(b.nextReviewDate) || 0);
+                if (dtDiff !== 0) return dtDiff;
+                return (Number(b.incorrect) || 0) - (Number(a.incorrect) || 0);
+            });
+
+            // Step 3: Fill earliest days with most urgent cards (L1 & leeches ALWAYS land earliest!)
+            const assignments = new Map();
+            let cursor = 0;
+            let l1Count = 0, l2Count = 0, l3pCount = 0;
+            for (let d = 0; d < days; d++) {
+                const b = buckets[d];
+                for (let c = 0; c < b.added && cursor < sorted.length; c++) {
+                    const card = sorted[cursor++];
+                    assignments.set(card.id, b.dayStartMs);
+                    const lv = Number(card.level) || 1;
+                    if (lv <= 1) { b.l1++; l1Count++; }
+                    else if (lv === 2) { b.l2++; l2Count++; }
+                    else { b.l3p++; l3pCount++; }
+                }
+            }
+
+            return { buckets, assignments, totalMoved: assignments.size, l1Count, l2Count, l3pCount };
+        }
+
+        function applyReviewSpreadPlan(plan, undoLabel = 'Manual Spread') {
+            if (!plan || !plan.assignments || plan.assignments.size === 0) return 0;
+            const prevDates = {};
+            const prevSpreadAt = {};
+            const nowTs = Date.now();
+            let actuallyChanged = 0;
+
+            state.terms = state.terms.map(t => {
+                if (!t || !plan.assignments.has(t.id)) return t;
+                const newDate = plan.assignments.get(t.id);
+                prevDates[t.id] = t.nextReviewDate;
+                prevSpreadAt[t.id] = t.spreadAt;
+                if (t.nextReviewDate !== newDate) actuallyChanged++;
+                return { ...t, nextReviewDate: newDate, spreadAt: nowTs };
+            });
+
+            if (actuallyChanged === 0) return 0;
+            state.lastSpreadUndo = {
+                ts: nowTs,
+                label: undoLabel,
+                count: plan.assignments.size,
+                prevDates,
+                prevSpreadAt
+            };
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            return plan.assignments.size;
+        }
+
+        function checkAndRunAutoSpreadOverdue() {
+            if (!state.autoSpreadOverdue) return false;
+            if (state.currentView === 'session' || state.sessionConflict) return false;
+            const todayStart = getTodayStart();
+            const todayKey = getLocalDateKeyStr(todayStart);
+            if (state.lastAutoSpreadDate === todayKey) return false;
+
+            // Detect accidental leftover overdue cards from YESTERDAY or earlier (strictly < todayStart!)
+            const leftoverOverdue = state.terms.filter(t =>
+                t && !t.isNew && Number.isFinite(t.nextReviewDate) && t.nextReviewDate > 0 && t.nextReviewDate < todayStart
+            );
+            if (leftoverOverdue.length === 0) return false;
+
+            const days = [3, 5, 7].includes(Number(state.spreadDays)) ? Number(state.spreadDays) : 5;
+            const strategy = ['balance', 'even'].includes(state.spreadStrategy) ? state.spreadStrategy : 'balance';
+            // Spread leftover overdue cards starting Today..Day+(days-1) so today gets its fair balanced share & L1s stay urgent!
+            const plan = computeReviewSpreadPlan(leftoverOverdue, { days, strategy, startOffsetDays: 0 });
+            const moved = applyReviewSpreadPlan(plan, `Auto-Spread • ${days}d`);
+            if (moved > 0) {
+                state.lastAutoSpreadDate = todayKey;
+                saveLocalTelemetryOnly(false);
+                showToast(`🌊 Auto-Spread: ${moved} leftover review${moved === 1 ? '' : 's'} kinalat sa ${days} araw (L1 prioritized)!`);
+                return true;
+            }
+            return false;
+        }
+
+        window.openSpreadModal = (event) => {
+            if (event) event.stopPropagation();
+            state.showSpreadModal = true;
+            renderApp();
+        };
+        window.closeSpreadModal = (event) => {
+            if (event) event.stopPropagation();
+            state.showSpreadModal = false;
+            renderApp();
+        };
+        window.setSpreadDays = (days, event) => {
+            if (event) event.stopPropagation();
+            const n = Number(days);
+            if (![3, 5, 7].includes(n)) return;
+            state.spreadDays = n;
+            saveLocalTelemetryOnly(true);
+            renderApp();
+        };
+        window.setSpreadStrategy = (strategy, event) => {
+            if (event) event.stopPropagation();
+            if (!['balance', 'even'].includes(strategy)) return;
+            state.spreadStrategy = strategy;
+            saveLocalTelemetryOnly(true);
+            renderApp();
+        };
+        window.setSpreadIncludeToday = (val, event) => {
+            if (event) event.stopPropagation();
+            state.spreadIncludeToday = Boolean(val);
+            renderApp();
+        };
+        window.toggleAutoSpreadOverdue = (event) => {
+            if (event) event.stopPropagation();
+            state.autoSpreadOverdue = !state.autoSpreadOverdue;
+            saveLocalTelemetryOnly(true);
+            renderApp();
+            showToast(state.autoSpreadOverdue
+                ? `⚡ Auto-Spread ON: Accidental leftover reviews auto-spread across ${state.spreadDays || 5} days!`
+                : "Auto-Spread Leftover turned OFF."
+            );
+        };
+        window.confirmApplyManualSpread = (event) => {
+            if (event) event.stopPropagation();
+            const dueCards = getActiveDashboardDueTerms();
+            if (dueCards.length === 0) {
+                state.showSpreadModal = false;
+                renderApp();
+                showToast("Wala nang due review cards today!");
+                return;
+            }
+            const days = [3, 5, 7].includes(Number(state.spreadDays)) ? Number(state.spreadDays) : 5;
+            const strategy = ['balance', 'even'].includes(state.spreadStrategy) ? state.spreadStrategy : 'balance';
+            const startOffsetDays = state.spreadIncludeToday ? 0 : 1;
+            const plan = computeReviewSpreadPlan(dueCards, { days, strategy, startOffsetDays });
+            const moved = applyReviewSpreadPlan(plan, `${days}d • ${strategy === 'balance' ? 'Balanced' : 'Even'}`);
+            state.showSpreadModal = false;
+            renderApp();
+            if (moved > 0) {
+                showToast(`🌊 Spread ${moved} review card${moved === 1 ? '' : 's'} across ${days} days!${startOffsetDays === 1 ? ' Cleared for tonight!' : ''}`);
+            }
+        };
+        window.undoLastReviewSpread = (event) => {
+            if (event) event.stopPropagation();
+            const u = state.lastSpreadUndo;
+            if (!u || !u.prevDates) return;
+            const nowTs = Date.now();
+            state.terms = state.terms.map(t => {
+                if (!t || !(t.id in u.prevDates)) return t;
+                return { ...t, nextReviewDate: u.prevDates[t.id], spreadAt: nowTs };
+            });
+            const restoredCount = u.count || Object.keys(u.prevDates).length;
+            state.lastSpreadUndo = null;
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast(`↩️ Restored ${restoredCount} cards back to their original due dates!`);
         };
         window.toggleWeeklyTargetEditor = () => {
             state.showWeeklyTargetEditor = !state.showWeeklyTargetEditor;
@@ -10415,6 +10707,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 window.closeNoteImageLightbox();
                 return;
             }
+            if (e.key === 'Escape' && state.showSpreadModal) {
+                e.preventDefault();
+                window.closeSpreadModal();
+                return;
+            }
             // Ignore keypresses if the user is typing in an input or textarea or Close-Eye Mode is handling keys
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
             if (typeof closeEyeState !== 'undefined' && closeEyeState.active) return;
@@ -11776,6 +12073,20 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             <button type="button" onclick="window.startCloseEyeReviewSession('review')" ${dueTerms.length === 0 ? 'disabled' : ''} class="w-full py-2 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 disabled:bg-slate-100 disabled:text-slate-400 disabled:border-slate-200 text-indigo-700 border border-indigo-200 font-extrabold text-xs flex items-center justify-center gap-1.5 transition-all active:scale-95" title="1-Finger Close-Eye Audio Review (Correct +1 / Wrong Lvl 1 • Swipe ←/→ Repeat)">
                                 <i class="ph-fill ph-eye-closed text-sm"></i> Close-Eye Audio Review
                             </button>
+                            <div class="flex items-center gap-1.5 pt-0.5">
+                                <button type="button" onclick="window.openSpreadModal(event)" class="flex-1 py-1.5 px-2.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 font-extrabold text-[11px] flex items-center justify-center gap-1 transition-all active:scale-95" title="Spread remaining review quota across upcoming days (L1 prioritized early!)">
+                                    <i class="ph-bold ph-waves text-sm"></i> Spread Out${dueTerms.length > 0 ? ` (${dueTerms.length})` : ''}
+                                </button>
+                                <button type="button" onclick="window.toggleAutoSpreadOverdue(event)" class="py-1.5 px-2.5 rounded-xl border font-extrabold text-[11px] flex items-center gap-1 transition-all active:scale-95 shrink-0 ${state.autoSpreadOverdue ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100' : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'}" title="${state.autoSpreadOverdue ? `Auto-Spread ON: Accidental leftover due cards automatically spread across ${state.spreadDays || 5} days next morning` : 'Auto-Spread OFF: Click to enable automatic overnight spread of leftover reviews'}">
+                                    <i class="ph-fill ${state.autoSpreadOverdue ? 'ph-lightning' : 'ph-lightning-slash'} text-xs"></i> Auto: ${state.autoSpreadOverdue ? 'ON' : 'OFF'}
+                                </button>
+                            </div>
+                            ${state.lastSpreadUndo ? `
+                            <div class="px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-[10px] font-bold text-amber-800 flex items-center justify-between gap-2 fade-in">
+                                <span class="truncate">🌊 Spread ${state.lastSpreadUndo.count} cards (${escapeHTML(state.lastSpreadUndo.label)})</span>
+                                <button type="button" onclick="window.undoLastReviewSpread(event)" class="px-2 py-0.5 rounded-lg bg-amber-200/90 hover:bg-amber-200 text-amber-950 font-black shrink-0 transition-colors">↩️ Undo</button>
+                            </div>
+                            ` : ''}
                         </div>
                     </div>
 
@@ -17886,6 +18197,134 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 `;
             }
 
+            if (state.showSpreadModal) {
+                const spreadDueCards = getActiveDashboardDueTerms();
+                const spDays = [3, 5, 7].includes(Number(state.spreadDays)) ? Number(state.spreadDays) : 5;
+                const spStrat = ['balance', 'even'].includes(state.spreadStrategy) ? state.spreadStrategy : 'balance';
+                const spStartOffset = state.spreadIncludeToday ? 0 : 1;
+                const previewPlan = computeReviewSpreadPlan(spreadDueCards, { days: spDays, strategy: spStrat, startOffsetDays: spStartOffset });
+                const previewL1 = spreadDueCards.filter(t => (Number(t.level) || 1) <= 1).length;
+                const previewL2 = spreadDueCards.filter(t => (Number(t.level) || 1) === 2).length;
+                const previewL3p = spreadDueCards.length - previewL1 - previewL2;
+
+                content += `
+                <div onclick="window.closeSpreadModal(event)" class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 fade-in">
+                    <div onclick="event.stopPropagation()" class="bg-white rounded-3xl max-w-lg w-full max-h-[90vh] flex flex-col p-5 md:p-6 shadow-2xl border border-slate-200 zoom-in">
+                        <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 shrink-0">
+                            <div class="flex items-center gap-2.5">
+                                <div class="p-2 rounded-xl bg-teal-100 text-teal-700"><i class="ph-fill ph-waves text-xl"></i></div>
+                                <div>
+                                    <h3 class="font-black text-slate-900 text-base leading-tight">Spread Out Review Quota</h3>
+                                    <p class="text-[11px] font-semibold text-slate-500">L1 &amp; leeches stay earliest • 1-tap Undo anytime</p>
+                                </div>
+                            </div>
+                            <button type="button" onclick="window.closeSpreadModal(event)" class="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-500 transition-colors">
+                                <i class="ph-bold ph-x text-base"></i>
+                            </button>
+                        </div>
+
+                        <div class="overflow-y-auto custom-scrollbar space-y-4 py-4 pr-0.5">
+                            <!-- Remaining Summary -->
+                            <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 flex-wrap">
+                                <div>
+                                    <span class="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Remaining Due Today</span>
+                                    <span class="text-2xl font-black font-mono ${spreadDueCards.length > 0 ? 'text-teal-700' : 'text-slate-500'}">${spreadDueCards.length} <span class="text-xs font-bold text-slate-500">cards</span></span>
+                                </div>
+                                ${spreadDueCards.length > 0 ? `
+                                <div class="flex items-center gap-1.5 text-[11px] font-extrabold font-mono flex-wrap">
+                                    ${previewL1 > 0 ? `<span class="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-800 border border-rose-200">L1: ${previewL1}</span>` : ''}
+                                    ${previewL2 > 0 ? `<span class="px-2 py-0.5 rounded-lg bg-amber-100 text-amber-800 border border-amber-200">L2: ${previewL2}</span>` : ''}
+                                    ${previewL3p > 0 ? `<span class="px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-200">L3+: ${previewL3p}</span>` : ''}
+                                </div>
+                                ` : `<span class="text-xs font-bold text-emerald-600">✓ All clear today!</span>`}
+                            </div>
+
+                            <!-- Controls -->
+                            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                    <span class="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">Spread Across</span>
+                                    <div class="flex bg-slate-100 p-1 rounded-xl gap-1 text-xs font-extrabold">
+                                        ${[3, 5, 7].map(d => `
+                                            <button type="button" onclick="window.setSpreadDays(${d}, event)" class="flex-1 py-1.5 rounded-lg transition-all ${spDays === d ? 'bg-white text-teal-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">${d} Days</button>
+                                        `).join('')}
+                                    </div>
+                                </div>
+                                <div>
+                                    <span class="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">Distribution Style</span>
+                                    <div class="flex bg-slate-100 p-1 rounded-xl gap-1 text-[11px] font-extrabold">
+                                        <button type="button" onclick="window.setSpreadStrategy('balance', event)" class="flex-1 py-1.5 px-2 rounded-lg transition-all ${spStrat === 'balance' ? 'bg-white text-teal-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Fill lightest upcoming days first so daily load stays flat">⚖️ Balance</button>
+                                        <button type="button" onclick="window.setSpreadStrategy('even', event)" class="flex-1 py-1.5 px-2 rounded-lg transition-all ${spStrat === 'even' ? 'bg-white text-teal-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Split remaining cards equally across each day (respects light days!)">➗ Even</button>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div>
+                                <span class="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">When to Start</span>
+                                <div class="flex bg-slate-100 p-1 rounded-xl gap-1 text-xs font-extrabold">
+                                    <button type="button" onclick="window.setSpreadIncludeToday(false, event)" class="flex-1 py-1.5 px-2 rounded-lg transition-all ${!state.spreadIncludeToday ? 'bg-white text-teal-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">🌙 Clear Tonight → 0 (Start Tomorrow)</button>
+                                    <button type="button" onclick="window.setSpreadIncludeToday(true, event)" class="flex-1 py-1.5 px-2 rounded-lg transition-all ${state.spreadIncludeToday ? 'bg-white text-teal-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">☀️ Include Today</button>
+                                </div>
+                            </div>
+
+                            <!-- Live Day-by-Day Preview -->
+                            ${spreadDueCards.length > 0 ? `
+                            <div>
+                                <div class="flex items-center justify-between mb-1.5">
+                                    <span class="text-[10px] font-black uppercase tracking-wider text-slate-500">Live Preview (Before → After)</span>
+                                    ${!state.spreadIncludeToday ? `<span class="text-[10px] font-extrabold text-emerald-600">Tonight: ${spreadDueCards.length} → 0</span>` : ''}
+                                </div>
+                                <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                    ${previewPlan.buckets.map(b => `
+                                        <div class="p-2.5 rounded-xl border ${b.added > 0 ? 'bg-teal-50/80 border-teal-200' : 'bg-slate-50 border-slate-200'}">
+                                            <div class="flex items-center justify-between gap-1 text-[10px] font-extrabold text-slate-500">
+                                                <span>${b.dayLabel}</span>
+                                                <span class="font-mono">${b.dateShort}</span>
+                                            </div>
+                                            <div class="mt-1 flex items-baseline gap-1 font-mono">
+                                                <span class="text-xs font-bold text-slate-400">${b.existing}</span>
+                                                <span class="text-[10px] text-slate-400">→</span>
+                                                <span class="text-base font-black text-slate-900">${b.after}</span>
+                                                ${b.added > 0 ? `<span class="text-[10px] font-black text-teal-700">(+${b.added})</span>` : ''}
+                                            </div>
+                                            ${b.added > 0 ? `
+                                            <div class="mt-1 text-[9px] font-bold text-slate-500 truncate">
+                                                ${[b.l1 > 0 ? `L1:${b.l1}` : '', b.l2 > 0 ? `L2:${b.l2}` : '', b.l3p > 0 ? `L3+:${b.l3p}` : ''].filter(Boolean).join(' • ')}
+                                            </div>
+                                            ` : `<div class="mt-1 text-[9px] font-bold text-slate-400">No extra added</div>`}
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            </div>
+                            ` : ''}
+
+                            <!-- Auto-Spread Overnight Toggle -->
+                            <div class="p-3 rounded-2xl border ${state.autoSpreadOverdue ? 'bg-emerald-50/80 border-emerald-200' : 'bg-slate-50 border-slate-200'} flex items-start justify-between gap-3">
+                                <div class="space-y-0.5">
+                                    <div class="text-xs font-black ${state.autoSpreadOverdue ? 'text-emerald-900' : 'text-slate-700'} flex items-center gap-1.5">
+                                        <i class="ph-fill ph-lightning text-sm ${state.autoSpreadOverdue ? 'text-emerald-600' : 'text-slate-400'}"></i>
+                                        Auto-Spread Accidental Leftovers
+                                    </div>
+                                    <p class="text-[11px] font-medium text-slate-600 leading-snug">
+                                        Kapag nakatulog o may naiwang due cards kahapon, automatic niyang ikakalat kinabukasan sa susunod na <b>${spDays} days</b> (${spStrat === 'balance' ? 'Balance Lightest' : 'Even Split'}) para walang backlog wall — may 1-tap Undo pa rin!
+                                    </p>
+                                </div>
+                                <button type="button" onclick="window.toggleAutoSpreadOverdue(event)" class="px-3 py-1.5 rounded-xl text-xs font-black shrink-0 border transition-all active:scale-95 ${state.autoSpreadOverdue ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-100'}">
+                                    ${state.autoSpreadOverdue ? 'ON' : 'OFF'}
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="flex gap-2.5 pt-3 border-t border-slate-100 shrink-0">
+                            <button type="button" onclick="window.closeSpreadModal(event)" class="flex-1 py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-sm transition-colors">Close</button>
+                            <button type="button" onclick="window.confirmApplyManualSpread(event)" ${spreadDueCards.length === 0 ? 'disabled' : ''} class="flex-1 py-2.5 px-4 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-black text-sm transition-all active:scale-95 shadow-sm flex items-center justify-center gap-1.5">
+                                <i class="ph-bold ph-waves"></i> Spread ${spreadDueCards.length} Cards
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                `;
+            }
+
             appDiv.innerHTML = content;
 
             // --- STREAMING_CHUNK:Rendering Math Formulas ---
@@ -17914,6 +18353,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
         window.initApp = () => {
             loadData();
+            if (!isFirebaseConfigured && typeof checkAndRunAutoSpreadOverdue === 'function') {
+                checkAndRunAutoSpreadOverdue();
+            }
             window.logDailyStats(); // Log stats on startup
             renderApp();
         };
