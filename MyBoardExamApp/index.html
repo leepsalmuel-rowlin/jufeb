@@ -497,7 +497,18 @@
             forecastPhase2Ratio: 1.0, 
             actualForecastData: null,
             simulatedForecastData: null,
-            forecastStartDate: null
+            forecastStartDate: null,
+            forecastTab: 'calendar', // 'calendar' (Feb 14 Quota Calendar & Forecaster) | 'classic' (Legacy Mastery Simulator)
+            calForecastView: 'projected', // 'projected' (Full Re-Reviews + New Impact) | 'raw' (Current Scheduled Due Only)
+            calForecastNewPerDay: 100,
+            calForecastStartDate: '', // Empty = Today (local YYYY-MM-DD)
+            calForecastEndDate: '2027-02-01',
+            calForecastTargetDate: '2027-02-14',
+            calForecastSundayRest: true,
+            calForecastUseCustomRates: false,
+            calForecastCustomAccPct: 72,
+            calForecastCustomNewPerfPct: 28,
+            calForecastSelectedDate: null
         };
 
         window.setTimePerCard = (val) => {
@@ -10348,7 +10359,353 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         window.setForecastMode = (mode) => {
             state.forecastMode = mode;
             renderApp();
+        };
+
+        // --- FEB 14 QUOTA CALENDAR & ACTUAL-RATE NEW-CARD FORECASTER ---
+        function parseLocalDateKeyMs(dateStr) {
+            if (!dateStr || typeof dateStr !== 'string') return NaN;
+            const m = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+            if (!m) return NaN;
+            return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])).getTime();
         }
+
+        function getForecastScopedTerms(folderId = 'all') {
+            if (!folderId || folderId === 'all') return state.terms || [];
+            let targetIds = [folderId];
+            let i = 0;
+            while (i < targetIds.length) {
+                const children = (state.folders || []).filter(f => f.parentId === targetIds[i]).map(f => f.id);
+                targetIds = targetIds.concat(children);
+                i++;
+            }
+            return (state.terms || []).filter(t => targetIds.includes(t.folderId));
+        }
+
+        function computeActualPromotionRates(scopedTerms = null) {
+            const terms = Array.isArray(scopedTerms) ? scopedTerms : (state.terms || []);
+            const grad = terms.filter(t => t && !t.isNew && !t.isErroneous);
+
+            // 1. Real logged Review Accuracy from activityLog (last 30 active days — unbiased real-time review pass rate!)
+            const act = state.activityLog || {};
+            const actDates = Object.keys(act).sort().slice(-30);
+            let logRC = 0, logRW = 0, logAllC = 0, logAllW = 0, logAllSec = 0;
+            actDates.forEach(dk => {
+                const hrs = act[dk] || {};
+                Object.keys(hrs).forEach(hk => {
+                    const b = hrs[hk] || {};
+                    logRC += Number(b.rc) || 0;
+                    logRW += Number(b.rw) || 0;
+                    logAllC += Number(b.c) || 0;
+                    logAllW += Number(b.w) || 0;
+                    logAllSec += Number(b.s) || 0;
+                });
+            });
+
+            // 2. Per-level empirical pass rate from graduated cards + Bayesian smoothing
+            const byLvl = { 1: { c: 0, w: 0, n: 0 }, 2: { c: 0, w: 0, n: 0 }, 3: { c: 0, w: 0, n: 0 }, 4: { c: 0, w: 0, n: 0 }, 5: { c: 0, w: 0, n: 0 } };
+            let cardTotC = 0, cardTotW = 0, revPerfectJumps = 0;
+            grad.forEach(t => {
+                const lv = Math.min(5, Math.max(1, Number(t.level) || 1));
+                const c = Number(t.correct) || 0;
+                const w = Number(t.incorrect) || 0;
+                byLvl[lv].n++;
+                byLvl[lv].c += c;
+                byLvl[lv].w += w;
+                cardTotC += c;
+                cardTotW += w;
+                if ((c + w) >= 2 && lv >= 4 && c <= 2) revPerfectJumps++;
+            });
+
+            const hasLoggedReviewSplit = (logRC + logRW) >= 20;
+            const overallRevAcc = hasLoggedReviewSplit
+                ? (logRC / (logRC + logRW))
+                : ((cardTotC + cardTotW) >= 20 ? (cardTotC / (cardTotC + cardTotW)) : 0.72);
+            const sampleReviews = hasLoggedReviewSplit ? (logRC + logRW) : (cardTotC + cardTotW);
+
+            const defaults = { 1: 0.56, 2: 0.66, 3: 0.75, 4: 0.83, 5: 0.92 };
+            const prior = 12;
+            const levelPassRates = {};
+            for (let lv = 1; lv <= 5; lv++) {
+                const b = byLvl[lv];
+                const rawRate = (b.c + prior * defaults[lv]) / (b.c + b.w + prior);
+                levelPassRates[lv] = Math.max(0.30, Math.min(0.97, rawRate));
+            }
+            // Gently calibrate L1..L5 curve so its review-frequency-weighted mean tracks unbiased recent activityLog review accuracy!
+            if (hasLoggedReviewSplit && sampleReviews >= 50) {
+                const weightedEst = 0.28 * levelPassRates[1] + 0.27 * levelPassRates[2] + 0.25 * levelPassRates[3] + 0.14 * levelPassRates[4] + 0.06 * levelPassRates[5];
+                const delta = Math.max(-0.12, Math.min(0.12, (overallRevAcc - weightedEst) * 0.65));
+                for (let lv = 1; lv <= 5; lv++) {
+                    levelPassRates[lv] = Math.max(0.32, Math.min(0.97, levelPassRates[lv] + delta));
+                }
+            }
+            // Ensure smooth monotonic progression L1 <= L2 <= L3 <= L4 <= L5 <= L6
+            for (let lv = 2; lv <= 5; lv++) {
+                if (levelPassRates[lv] < levelPassRates[lv - 1]) {
+                    levelPassRates[lv] = Math.min(0.97, levelPassRates[lv - 1] + 0.02);
+                }
+            }
+            levelPassRates[6] = Math.min(0.98, Math.max(0.94, levelPassRates[5] + 0.03));
+
+            // 3. Empirical New Intake -> Perfect (L4, +15d) Rate (prefer recent 45d cards matching 1-pass intake!)
+            const recentCutoff = Date.now() - 45 * MS_PER_DAY;
+            const recentGrad = grad.filter(t => (Number(t.graduatedDate) || 0) >= recentCutoff);
+            const intakeSamplePool = recentGrad.length >= 20 ? recentGrad : grad;
+            let newPerfectRate = 0.25;
+            if (intakeSamplePool.length >= 10) {
+                const jumped = intakeSamplePool.filter(t => (Number(t.level) || 1) >= 4 && (Number(t.correct) || 0) <= 2 && (Number(t.incorrect) || 0) === 0).length;
+                newPerfectRate = Math.max(0.0, Math.min(0.75, jumped / intakeSamplePool.length));
+            }
+
+            // 4. Conservative Review Perfect (+3 Levels) Share among passing reviews
+            const reviewPerfectShare = cardTotC >= 30
+                ? Math.max(0.0, Math.min(0.15, revPerfectJumps / Math.max(1, cardTotC)))
+                : 0.05;
+
+            // 5. Real Average Seconds / Card from activityLog
+            const logTotalCards = logAllC + logAllW;
+            const avgSecPerCard = (logTotalCards >= 20 && logAllSec > 0)
+                ? Math.max(4, Math.min(45, logAllSec / logTotalCards))
+                : Math.max(4, Math.min(45, Number(state.timePerCard) || 12));
+
+            return {
+                overallRevAcc,
+                sampleReviews,
+                sourceLabel: hasLoggedReviewSplit ? `${sampleReviews.toLocaleString()} logged reviews (30d)` : `${sampleReviews.toLocaleString()} card attempts`,
+                levelPassRates,
+                newPerfectRate,
+                intakeSampleSize: intakeSamplePool.length,
+                reviewPerfectShare,
+                avgSecPerCard
+            };
+        }
+
+        function computeFeb14CalendarForecast(opts = {}) {
+            const todayStart = getTodayStart();
+            const todayKey = getLocalDateKeyStr(todayStart);
+            const targetKey = opts.targetDate || state.calForecastTargetDate || '2027-02-14';
+            let horizonTs = parseLocalDateKeyMs(targetKey);
+            if (!Number.isFinite(horizonTs) || horizonTs < todayStart) {
+                horizonTs = todayStart + 30 * MS_PER_DAY;
+            }
+            const totalDays = Math.min(180, Math.round((horizonTs - todayStart) / MS_PER_DAY) + 1);
+
+            const folderId = opts.folderId ?? state.forecastFolderId ?? 'all';
+            const scopedTerms = getForecastScopedTerms(folderId);
+            const actualRates = computeActualPromotionRates(scopedTerms);
+
+            // Apply optional custom What-If rates if enabled
+            const useCustom = Boolean(opts.useCustomRates ?? state.calForecastUseCustomRates);
+            let pLvl = { ...actualRates.levelPassRates };
+            let pNewPerfect = actualRates.newPerfectRate;
+            const pRevPerfectShare = actualRates.reviewPerfectShare;
+
+            if (useCustom) {
+                const customAcc = Math.max(0.35, Math.min(0.96, (Number(opts.customAccPct ?? state.calForecastCustomAccPct) || 72) / 100));
+                const shift = customAcc - actualRates.overallRevAcc;
+                for (let lv = 1; lv <= 6; lv++) {
+                    pLvl[lv] = Math.max(0.25, Math.min(0.98, actualRates.levelPassRates[lv] + shift));
+                }
+                pNewPerfect = Math.max(0.0, Math.min(0.80, (Number(opts.customNewPerfPct ?? state.calForecastCustomNewPerfPct) || 28) / 100));
+            }
+
+            const newPerDay = Math.max(0, Math.min(600, Number(opts.newPerDay ?? state.calForecastNewPerDay ?? 100)));
+            const newStartKey = (opts.newStartDate ?? state.calForecastStartDate) || todayKey;
+            const newEndKey = (opts.newEndDate ?? state.calForecastEndDate) || '2027-02-01';
+            const sundayRest = Boolean(opts.sundayRest ?? state.calForecastSundayRest);
+
+            const newStartMs = Number.isFinite(parseLocalDateKeyMs(newStartKey)) ? parseLocalDateKeyMs(newStartKey) : todayStart;
+            const newEndMs = Number.isFinite(parseLocalDateKeyMs(newEndKey)) ? parseLocalDateKeyMs(newEndKey) : parseLocalDateKeyMs('2027-02-01');
+
+            const baseDue = Array.from({ length: totalDays }, () => ({ 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 }));
+            const addedDue = Array.from({ length: totalDays }, () => ({ 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 }));
+            const rawDue = Array.from({ length: totalDays }, () => ({ total: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 }));
+
+            let existingGradCount = 0;
+            let existingNewCount = 0;
+
+            for (let i = 0; i < scopedTerms.length; i++) {
+                const t = scopedTerms[i];
+                if (!t) continue;
+                if (t.isNew) {
+                    existingNewCount++;
+                    continue;
+                }
+                existingGradCount++;
+                const nr = Number(t.nextReviewDate) || todayStart;
+                const dIdx = nr <= todayStart ? 0 : Math.round((nr - todayStart) / MS_PER_DAY);
+                if (dIdx >= 0 && dIdx < totalDays) {
+                    const lv = Math.min(6, Math.max(1, Number(t.level) || 1));
+                    baseDue[dIdx][lv] += 1;
+                    rawDue[dIdx].total += 1;
+                    rawDue[dIdx][lv] += 1;
+                }
+            }
+
+            const days = [];
+            let sumTotalRev = 0, sumBaseRev = 0, sumFromNewRev = 0, sumNewAdded = 0, sumRawSched = 0;
+            let peakDay = null;
+            let peakRawDay = null;
+
+            for (let d = 0; d < totalDays; d++) {
+                const dayMs = todayStart + d * MS_PER_DAY;
+                const dt = new Date(dayMs);
+                const dateKey = getLocalDateKeyStr(dayMs);
+                const dow = dt.getDay();
+                const isSun = dow === 0;
+
+                let baseRev = 0, fromNewRev = 0;
+                const byLevel = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+
+                for (let lv = 1; lv <= 6; lv++) {
+                    const bCnt = baseDue[d][lv];
+                    const aCnt = addedDue[d][lv];
+                    baseRev += bCnt;
+                    fromNewRev += aCnt;
+                    byLevel[lv] = Math.round(bCnt + aCnt);
+
+                    const pass = pLvl[lv];
+                    const fail = 1 - pass;
+                    const normalNextLv = Math.min(6, lv + 1);
+                    const perfNextLv = Math.min(6, lv + 3);
+                    const passNormalProb = pass * (1 - pRevPerfectShare);
+                    const passPerfProb = pass * pRevPerfectShare;
+
+                    const dNormal = d + INTERVALS[normalNextLv];
+                    const dPerf = d + INTERVALS[perfNextLv];
+                    const dFail = d + INTERVALS[1];
+
+                    if (bCnt > 0) {
+                        if (dNormal < totalDays) baseDue[dNormal][normalNextLv] += bCnt * passNormalProb;
+                        if (dPerf < totalDays) baseDue[dPerf][perfNextLv] += bCnt * passPerfProb;
+                        if (dFail < totalDays) baseDue[dFail][1] += bCnt * fail;
+                    }
+                    if (aCnt > 0) {
+                        if (dNormal < totalDays) addedDue[dNormal][normalNextLv] += aCnt * passNormalProb;
+                        if (dPerf < totalDays) addedDue[dPerf][perfNextLv] += aCnt * passPerfProb;
+                        if (dFail < totalDays) addedDue[dFail][1] += aCnt * fail;
+                    }
+                }
+
+                // Inject daily New Cards during [newStartMs .. newEndMs] using 1-Pass Intake promotion (pNewPerfect -> L4 +15d, rest -> L1 +1d)!
+                const inNewRange = (dayMs >= newStartMs && dayMs <= newEndMs);
+                const newToday = (inNewRange && newPerDay > 0 && !(sundayRest && isSun)) ? newPerDay : 0;
+                if (newToday > 0) {
+                    const dL4 = d + INTERVALS[4];
+                    const dL1 = d + INTERVALS[1];
+                    if (dL4 < totalDays) addedDue[dL4][4] += newToday * pNewPerfect;
+                    if (dL1 < totalDays) addedDue[dL1][1] += newToday * (1 - pNewPerfect);
+                }
+
+                const baseRevR = Math.round(baseRev);
+                const fromNewRevR = Math.round(fromNewRev);
+                const totalRevR = Math.round(baseRev + fromNewRev);
+                const rawSchedR = rawDue[d].total;
+                const estMinutes = Math.round(((totalRevR + newToday) * actualRates.avgSecPerCard) / 60);
+                const estRawMinutes = Math.round((rawSchedR * actualRates.avgSecPerCard) / 60);
+
+                const dayEntry = {
+                    dayIndex: d,
+                    dayMs,
+                    dateKey,
+                    dow,
+                    isToday: d === 0,
+                    isSunday: isSun,
+                    isFeb14: dateKey === '2027-02-14',
+                    inNewRange,
+                    rawScheduled: rawSchedR,
+                    rawByLevel: { ...rawDue[d] },
+                    baseReview: baseRevR,
+                    fromNewReview: fromNewRevR,
+                    totalReview: totalRevR,
+                    newToday,
+                    totalWorkload: totalRevR + newToday,
+                    byLevel,
+                    estMinutes,
+                    estRawMinutes
+                };
+                days.push(dayEntry);
+
+                sumTotalRev += totalRevR;
+                sumBaseRev += baseRevR;
+                sumFromNewRev += fromNewRevR;
+                sumNewAdded += newToday;
+                sumRawSched += rawSchedR;
+                if (!peakDay || totalRevR > peakDay.totalReview) peakDay = dayEntry;
+                if (!peakRawDay || rawSchedR > peakRawDay.rawScheduled) peakRawDay = dayEntry;
+            }
+
+            return {
+                todayKey,
+                targetKey,
+                newStartKey,
+                newEndKey,
+                newPerDay,
+                sundayRest,
+                useCustom,
+                effectiveRates: { levelPassRates: pLvl, newPerfectRate: pNewPerfect, reviewPerfectShare: pRevPerfectShare },
+                actualRates,
+                days,
+                totalDays,
+                existingGradCount,
+                existingNewCount,
+                projectedTotalBaseCards: existingGradCount + sumNewAdded,
+                avgDailyReview: Math.round(sumTotalRev / Math.max(1, totalDays)),
+                avgBaseReview: Math.round(sumBaseRev / Math.max(1, totalDays)),
+                avgFromNewReview: Math.round(sumFromNewRev / Math.max(1, totalDays)),
+                avgRawScheduled: Math.round(sumRawSched / Math.max(1, totalDays)),
+                totalNewAdded: sumNewAdded,
+                avgDailyMinutes: Math.round(days.reduce((s, x) => s + x.estMinutes, 0) / Math.max(1, totalDays)),
+                peakDay,
+                peakRawDay
+            };
+        }
+
+        window.setForecastTab = (tab) => {
+            state.forecastTab = tab === 'classic' ? 'classic' : 'calendar';
+            renderApp();
+        };
+        window.setCalForecastView = (view) => {
+            state.calForecastView = view === 'raw' ? 'raw' : 'projected';
+            renderApp();
+        };
+        window.setCalForecastNewPerDay = (val) => {
+            const n = Math.max(0, Math.min(600, parseInt(val, 10) || 0));
+            state.calForecastNewPerDay = n;
+            renderApp();
+        };
+        window.setCalForecastDateRange = (which, val) => {
+            if (!val) return;
+            if (which === 'start') state.calForecastStartDate = val;
+            else if (which === 'end') state.calForecastEndDate = val;
+            renderApp();
+        };
+        window.toggleCalForecastSundayRest = () => {
+            state.calForecastSundayRest = !state.calForecastSundayRest;
+            renderApp();
+        };
+        window.setCalForecastFolder = (folderId) => {
+            state.forecastFolderId = folderId || 'all';
+            renderApp();
+        };
+        window.toggleCalForecastCustomRates = (useCustom) => {
+            state.calForecastUseCustomRates = Boolean(useCustom);
+            if (state.calForecastUseCustomRates) {
+                const ar = computeActualPromotionRates(getForecastScopedTerms(state.forecastFolderId));
+                state.calForecastCustomAccPct = Math.round(ar.overallRevAcc * 100);
+                state.calForecastCustomNewPerfPct = Math.round(ar.newPerfectRate * 100);
+            }
+            renderApp();
+        };
+        window.setCalForecastCustomRate = (field, val) => {
+            const num = Math.max(0, Math.min(95, parseInt(val, 10) || 0));
+            if (field === 'acc') state.calForecastCustomAccPct = Math.max(35, num);
+            else if (field === 'newPerf') state.calForecastCustomNewPerfPct = Math.min(80, num);
+            renderApp();
+        };
+        window.selectCalForecastDate = (dateKey) => {
+            state.calForecastSelectedDate = (state.calForecastSelectedDate === dateKey) ? null : dateKey;
+            renderApp();
+        };
 
         window.toggleTermSelect = (id) => {
             if (state.selectedTerms.includes(id)) {
@@ -11195,8 +11552,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             <button onclick="window.setView('analytics')" class="px-2.5 md:px-3.5 py-2 rounded-lg font-bold text-xs md:text-sm transition-all flex items-center gap-1.5 ${state.currentView === 'analytics' ? 'bg-white shadow-sm text-emerald-600' : 'text-slate-500 hover:text-slate-700'}" title="Study Analytics">
                                 <i class="ph-fill ph-chart-line-up text-lg"></i> <span class="hidden lg:inline">Analytics</span>
                             </button>
-                            <button onclick="window.setView('forecast')" class="px-2.5 md:px-3.5 py-2 rounded-lg font-bold text-xs md:text-sm transition-all flex items-center gap-1.5 ${state.currentView === 'forecast' ? 'bg-white shadow-sm text-purple-600' : 'text-slate-500 hover:text-slate-700'}" title="Forecast">
-                                <i class="ph-fill ph-crystal-ball text-lg"></i> <span class="hidden lg:inline">Forecast</span>
+                            <button onclick="window.setView('forecast')" class="px-2.5 md:px-3.5 py-2 rounded-lg font-bold text-xs md:text-sm transition-all flex items-center gap-1.5 ${state.currentView === 'forecast' ? 'bg-white shadow-sm text-purple-600' : 'text-slate-500 hover:text-slate-700'}" title="Feb 14 Quota Calendar & Review Forecaster">
+                                <i class="ph-fill ph-calendar-dots text-lg"></i> <span class="hidden lg:inline">Forecast</span>
                             </button>
                         </div>
                         <button type="button" onclick="window.toggleTheme(event)" class="p-2 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 flex items-center gap-1 transition-colors" title="${state.activeTheme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'} (Default: ${state.defaultTheme})">
@@ -15367,7 +15724,355 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         }
 
         // --- STREAMING_CHUNK:Forecast UI ---
+        function renderFeb14QuotaCalendarSection() {
+            const fc = computeFeb14CalendarForecast();
+            const isRaw = state.calForecastView === 'raw';
+            const folderOptionsHtml = `<option value="all" ${state.forecastFolderId === 'all' ? 'selected' : ''}>All Sets (${(state.terms || []).length})</option>` +
+                (state.folders || []).map(f => `<option value="${f.id}" ${state.forecastFolderId === f.id ? 'selected' : ''}>${escapeHTML(f.name)}</option>`).join('');
+
+            const fmtTime = (mins) => {
+                if (mins <= 0) return '0m';
+                if (mins < 60) return `${mins}m`;
+                return `${(mins / 60).toFixed(1)}h`;
+            };
+
+            const fmtDateShort = (dk) => {
+                const ms = parseLocalDateKeyMs(dk);
+                if (!Number.isFinite(ms)) return dk;
+                return new Date(ms).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+            };
+
+            // Group days by calendar month (Dec 2026, Jan 2027, Feb 2027 up to Feb 14)
+            const monthGroups = [];
+            const monthMap = new Map();
+            fc.days.forEach(d => {
+                const dt = new Date(d.dayMs);
+                const mKey = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+                if (!monthMap.has(mKey)) {
+                    const grp = {
+                        key: mKey,
+                        label: dt.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
+                        days: []
+                    };
+                    monthMap.set(mKey, grp);
+                    monthGroups.push(grp);
+                }
+                monthMap.get(mKey).days.push(d);
+            });
+
+            const selectedDay = state.calForecastSelectedDate
+                ? fc.days.find(d => d.dateKey === state.calForecastSelectedDate)
+                : null;
+
+            const selectedDrilldownHtml = selectedDay ? (() => {
+                const lvls = isRaw ? selectedDay.rawByLevel : selectedDay.byLevel;
+                const dDateFull = new Date(selectedDay.dayMs).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+                return `
+                <div class="p-4 md:p-5 rounded-3xl bg-purple-50 border-2 border-purple-300 shadow-sm space-y-3 fade-in">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                        <div class="flex items-center gap-2">
+                            <span class="px-2.5 py-1 rounded-xl bg-purple-100 text-purple-800 font-black text-xs">📅 ${dDateFull}</span>
+                            ${selectedDay.isToday ? `<span class="px-2 py-0.5 rounded-lg bg-blue-100 text-blue-700 font-black text-[10px]">TODAY</span>` : ''}
+                            ${selectedDay.isFeb14 ? `<span class="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-700 font-black text-[10px]">🏁 FEB 14</span>` : ''}
+                        </div>
+                        <button type="button" onclick="window.selectCalForecastDate('${selectedDay.dateKey}')" class="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-xs font-bold text-slate-600">✕ Close</button>
+                    </div>
+                    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+                        <div class="p-3 rounded-2xl bg-white border border-slate-200">
+                            <span class="text-[10px] font-black uppercase text-slate-400 block">Projected Review Quota</span>
+                            <span class="text-2xl font-black font-mono text-purple-700">${selectedDay.totalReview}</span>
+                            <span class="text-[10px] font-bold text-slate-500 block">Base ${selectedDay.baseReview} + New-Wave ${selectedDay.fromNewReview}</span>
+                        </div>
+                        <div class="p-3 rounded-2xl bg-white border border-slate-200">
+                            <span class="text-[10px] font-black uppercase text-slate-400 block">Raw Scheduled in Vault</span>
+                            <span class="text-2xl font-black font-mono text-slate-800">${selectedDay.rawScheduled}</span>
+                            <span class="text-[10px] font-bold text-slate-500 block">Before future re-reviews</span>
+                        </div>
+                        <div class="p-3 rounded-2xl bg-white border border-slate-200">
+                            <span class="text-[10px] font-black uppercase text-slate-400 block">New Cards Added</span>
+                            <span class="text-2xl font-black font-mono text-blue-600">+${selectedDay.newToday}</span>
+                            <span class="text-[10px] font-bold text-slate-500 block">${selectedDay.newToday > 0 ? `~${Math.round(selectedDay.newToday * fc.effectiveRates.newPerfectRate)} → L4 (+15d) • ~${Math.round(selectedDay.newToday * (1 - fc.effectiveRates.newPerfectRate))} → L1 (+1d)` : (selectedDay.isSunday && fc.sundayRest ? 'Sunday Rest (0 New)' : 'Outside new-card range')}</span>
+                        </div>
+                        <div class="p-3 rounded-2xl bg-white border border-slate-200">
+                            <span class="text-[10px] font-black uppercase text-slate-400 block">Est. Study Time</span>
+                            <span class="text-2xl font-black font-mono text-emerald-600">${fmtTime(isRaw ? selectedDay.estRawMinutes : selectedDay.estMinutes)}</span>
+                            <span class="text-[10px] font-bold text-slate-500 block">@ ~${Math.round(fc.actualRates.avgSecPerCard)}s/card actual speed</span>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2 flex-wrap pt-1 text-[11px] font-extrabold font-mono">
+                        <span class="text-slate-500 font-sans">Expected Review Mix:</span>
+                        <span class="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-800 border border-rose-200">L1: ${lvls[1] || 0}</span>
+                        <span class="px-2 py-0.5 rounded-lg bg-amber-100 text-amber-800 border border-amber-200">L2: ${lvls[2] || 0}</span>
+                        <span class="px-2 py-0.5 rounded-lg bg-blue-100 text-blue-800 border border-blue-200">L3: ${lvls[3] || 0}</span>
+                        <span class="px-2 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-200">L4: ${lvls[4] || 0}</span>
+                        <span class="px-2 py-0.5 rounded-lg bg-teal-100 text-teal-800 border border-teal-200">L5+: ${(lvls[5] || 0) + (lvls[6] || 0)}</span>
+                    </div>
+                </div>`;
+            })() : '';
+
+            const calendarsHtml = monthGroups.map(grp => {
+                const firstDow = grp.days[0].dow;
+                const blanksHtml = Array.from({ length: firstDow }, () => `<div class="rounded-2xl bg-slate-50/70 border border-slate-100 min-h-[96px]"></div>`).join('');
+
+                const cellsHtml = grp.days.map(d => {
+                    const dt = new Date(d.dayMs);
+                    const dayNum = dt.getDate();
+                    const primaryRev = isRaw ? d.rawScheduled : d.totalReview;
+                    const mins = isRaw ? d.estRawMinutes : d.estMinutes;
+                    const isSelected = state.calForecastSelectedDate === d.dateKey;
+
+                    let heatCls = 'bg-emerald-50 border-emerald-200';
+                    let numCls = 'text-emerald-700';
+                    if (primaryRev > 450) { heatCls = 'bg-rose-50 border-rose-300'; numCls = 'text-rose-700'; }
+                    else if (primaryRev > 300) { heatCls = 'bg-amber-50 border-amber-300'; numCls = 'text-amber-800'; }
+                    else if (primaryRev > 150) { heatCls = 'bg-blue-50 border-blue-200'; numCls = 'text-blue-700'; }
+                    else if (primaryRev === 0) { heatCls = 'bg-slate-50 border-slate-200'; numCls = 'text-slate-400'; }
+
+                    const ringCls = isSelected
+                        ? 'ring-2 ring-purple-500 border-purple-400 shadow-md'
+                        : d.isToday
+                            ? 'ring-2 ring-blue-400'
+                            : d.isFeb14
+                                ? 'ring-2 ring-rose-400'
+                                : 'hover:border-purple-300';
+
+                    const lvls = isRaw ? d.rawByLevel : d.byLevel;
+                    const lvlSum = Math.max(1, (lvls[1] || 0) + (lvls[2] || 0) + (lvls[3] || 0) + (lvls[4] || 0) + (lvls[5] || 0) + (lvls[6] || 0));
+                    const l1Pct = Math.round(((lvls[1] || 0) / lvlSum) * 100);
+                    const l2Pct = Math.round(((lvls[2] || 0) / lvlSum) * 100);
+                    const l3pPct = Math.max(0, 100 - l1Pct - l2Pct);
+
+                    return `
+                    <button type="button" onclick="window.selectCalForecastDate('${d.dateKey}')" class="text-left rounded-2xl border p-2.5 flex flex-col justify-between min-h-[104px] transition-all active:scale-[0.98] ${heatCls} ${ringCls}">
+                        <div class="flex items-center justify-between gap-1 w-full">
+                            <span class="text-xs font-black font-mono ${d.isToday ? 'text-blue-700' : d.isFeb14 ? 'text-rose-700' : 'text-slate-700'}">
+                                ${dayNum}${d.isToday ? ' <span class="text-[8px] px-1 py-0.5 rounded bg-blue-100 text-blue-700 font-sans">NOW</span>' : ''}${d.isFeb14 ? ' 🏁' : ''}
+                            </span>
+                            <span class="text-[9px] font-bold font-mono text-slate-400">${fmtTime(mins)}</span>
+                        </div>
+
+                        <div class="my-1">
+                            <div class="flex items-baseline gap-1">
+                                <span class="text-2xl font-black font-mono leading-none ${numCls}">${primaryRev}</span>
+                                <span class="text-[9px] font-bold text-slate-500 uppercase">rev</span>
+                            </div>
+                            ${!isRaw && d.fromNewReview > 0 ? `
+                            <div class="text-[9px] font-bold font-mono text-purple-700 mt-0.5 truncate" title="Base existing reviews + Extra reviews generated by +${fc.newPerDay} New/day">
+                                ${d.baseReview} + <span class="font-black">${d.fromNewReview} new-rev</span>
+                            </div>
+                            ` : `<div class="text-[9px] font-bold text-slate-400 mt-0.5">${isRaw ? `L1:${lvls[1] || 0} • L2:${lvls[2] || 0}` : `Base only`}</div>`}
+                        </div>
+
+                        <div class="w-full space-y-1">
+                            ${!isRaw && d.newToday > 0 ? `
+                            <div class="px-1.5 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[9px] font-black font-mono text-center">+${d.newToday} New</div>
+                            ` : (d.isSunday && fc.sundayRest && !isRaw ? `<div class="text-[9px] font-bold text-slate-400 text-center">Sun • 0 New</div>` : '')}
+                            ${primaryRev > 0 ? `
+                            <div class="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden flex" title="L1: ${lvls[1]||0} • L2: ${lvls[2]||0} • L3+: ${(lvls[3]||0)+(lvls[4]||0)+(lvls[5]||0)+(lvls[6]||0)}">
+                                ${l1Pct > 0 ? `<div class="h-full bg-rose-500" style="width:${l1Pct}%"></div>` : ''}
+                                ${l2Pct > 0 ? `<div class="h-full bg-amber-400" style="width:${l2Pct}%"></div>` : ''}
+                                ${l3pPct > 0 ? `<div class="h-full bg-emerald-400" style="width:${l3pPct}%"></div>` : ''}
+                            </div>
+                            ` : ''}
+                        </div>
+                    </button>`;
+                }).join('');
+
+                return `
+                <div class="bg-white p-4 md:p-6 rounded-3xl border border-slate-200 shadow-sm space-y-3">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                        <h3 class="text-lg font-black text-slate-800 flex items-center gap-2">
+                            <i class="ph-fill ph-calendar-blank text-purple-600"></i> ${grp.label}
+                        </h3>
+                        <span class="text-[11px] font-bold text-slate-500">Tap any date for full breakdown</span>
+                    </div>
+                    <div class="overflow-x-auto pb-1">
+                        <div class="min-w-[560px]">
+                            <div class="grid grid-cols-7 gap-2 mb-2 text-center text-[10px] font-black uppercase tracking-wider text-slate-400">
+                                <span class="text-rose-500">Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+                            </div>
+                            <div class="grid grid-cols-7 gap-2">
+                                ${blanksHtml}
+                                ${cellsHtml}
+                            </div>
+                        </div>
+                    </div>
+                </div>`;
+            }).join('');
+
+            const pEff = fc.effectiveRates.levelPassRates;
+
+            return `
+            <div class="space-y-5">
+                <!-- Interactive Forecaster Controls (0ms Live Update!) -->
+                <div class="bg-white p-5 md:p-6 rounded-3xl border-2 border-purple-200 shadow-sm space-y-4">
+                    <div class="flex items-center justify-between gap-3 flex-wrap">
+                        <div>
+                            <h2 class="text-lg font-black text-slate-900 flex items-center gap-2">
+                                <i class="ph-fill ph-sliders-horizontal text-purple-600"></i> New-Card Impact Forecaster (Today → Feb 14)
+                            </h2>
+                            <p class="text-xs text-slate-500 font-medium">Silipin kung ano magiging daily review quota mo kapag nagdagdag ka ng New cards sa pinili mong date range — base sa actual promotion rates mo!</p>
+                        </div>
+                        <div class="flex bg-slate-100 p-1 rounded-xl text-xs font-extrabold gap-1">
+                            <button type="button" onclick="window.setCalForecastView('projected')" class="px-3 py-1.5 rounded-lg transition-all ${!isRaw ? 'bg-white text-purple-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">🔮 Full Forecast</button>
+                            <button type="button" onclick="window.setCalForecastView('raw')" class="px-3 py-1.5 rounded-lg transition-all ${isRaw ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">📌 Raw Scheduled</button>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 items-end">
+                        <div>
+                            <label class="text-[10px] font-black uppercase tracking-wider text-blue-600 block mb-1.5">New Cards / Day</label>
+                            <div class="flex items-center gap-1.5">
+                                <input type="number" min="0" max="600" value="${fc.newPerDay}" onchange="window.setCalForecastNewPerDay(this.value)" class="w-20 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 font-black font-mono text-sm text-slate-800 outline-none focus:ring-2 focus:ring-purple-400" />
+                                <div class="flex gap-1 flex-wrap">
+                                    ${[0, 50, 100, 150, 200].map(n => `
+                                        <button type="button" onclick="window.setCalForecastNewPerDay(${n})" class="px-2 py-1.5 rounded-lg text-[11px] font-black font-mono border transition-all ${fc.newPerDay === n ? 'bg-blue-600 text-white border-blue-600' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-blue-50'}">${n}</button>
+                                    `).join('')}
+                                </div>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label class="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">Start New Cards On</label>
+                            <input type="date" value="${fc.newStartKey}" min="${fc.todayKey}" max="2027-02-14" onchange="window.setCalForecastDateRange('start', this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 font-bold text-xs text-slate-800 outline-none focus:ring-2 focus:ring-purple-400 cursor-pointer" />
+                        </div>
+
+                        <div>
+                            <label class="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">End New Cards On</label>
+                            <input type="date" value="${fc.newEndKey}" min="${fc.todayKey}" max="2027-02-14" onchange="window.setCalForecastDateRange('end', this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 font-bold text-xs text-slate-800 outline-none focus:ring-2 focus:ring-purple-400 cursor-pointer" />
+                        </div>
+
+                        <div>
+                            <label class="text-[10px] font-black uppercase tracking-wider text-slate-500 block mb-1.5">Deck Scope</label>
+                            <select onchange="window.setCalForecastFolder(this.value)" class="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 font-bold text-xs text-slate-800 outline-none focus:ring-2 focus:ring-purple-400 cursor-pointer">
+                                ${folderOptionsHtml}
+                            </select>
+                        </div>
+                    </div>
+
+                    <!-- Real Promotion Rates Telemetry Bar + Quick Toggles -->
+                    <div class="p-3.5 rounded-2xl bg-indigo-50 border border-indigo-200 space-y-2.5">
+                        <div class="flex items-center justify-between gap-2 flex-wrap">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="text-[10px] font-black uppercase tracking-wider text-indigo-800 flex items-center gap-1">
+                                    <i class="ph-fill ph-chart-bar text-sm"></i> ${fc.useCustom ? 'Custom What-If Rates' : `Actual Promotion Rates (${fc.actualRates.sourceLabel})`}
+                                </span>
+                                <span class="px-2 py-0.5 rounded-lg bg-white border border-indigo-200 text-[10px] font-extrabold font-mono text-indigo-800">
+                                    Review Acc: ${Math.round((fc.useCustom ? state.calForecastCustomAccPct : fc.actualRates.overallRevAcc * 100))}%
+                                </span>
+                                <span class="px-2 py-0.5 rounded-lg bg-white border border-indigo-200 text-[10px] font-extrabold font-mono text-emerald-700">
+                                    New → L4 Perfect: ${Math.round(fc.effectiveRates.newPerfectRate * 100)}%
+                                </span>
+                                <span class="px-2 py-0.5 rounded-lg bg-white border border-indigo-200 text-[10px] font-extrabold font-mono text-amber-700">
+                                    New → L1: ${Math.round((1 - fc.effectiveRates.newPerfectRate) * 100)}%
+                                </span>
+                            </div>
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <button type="button" onclick="window.toggleCalForecastSundayRest()" class="px-2.5 py-1 rounded-lg text-[10px] font-extrabold border transition-all ${fc.sundayRest ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-white text-slate-500 border-slate-200'}">
+                                    ${fc.sundayRest ? '✓ Sun Rest (0 New)' : 'Sun Rest: OFF'}
+                                </button>
+                                <button type="button" onclick="window.toggleCalForecastCustomRates(${!fc.useCustom})" class="px-2.5 py-1 rounded-lg text-[10px] font-extrabold border transition-all ${fc.useCustom ? 'bg-purple-600 text-white border-purple-600' : 'bg-white text-indigo-700 border-indigo-200 hover:bg-indigo-100'}">
+                                    ${fc.useCustom ? '↩ Use My Actual Rates' : '⚙️ What-If Rates'}
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="flex items-center gap-1.5 flex-wrap text-[10px] font-extrabold font-mono text-slate-600">
+                            <span class="font-sans text-slate-500">Per-Level Promote:</span>
+                            <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-rose-700">L1→L2: ${Math.round(pEff[1] * 100)}%</span>
+                            <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-amber-700">L2→L3: ${Math.round(pEff[2] * 100)}%</span>
+                            <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-blue-700">L3→L4: ${Math.round(pEff[3] * 100)}%</span>
+                            <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-emerald-700">L4→L5: ${Math.round(pEff[4] * 100)}%</span>
+                            <span class="px-2 py-0.5 rounded-md bg-white border border-slate-200 text-teal-700">L5→L6: ${Math.round(pEff[5] * 100)}%</span>
+                        </div>
+
+                        ${fc.useCustom ? `
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-indigo-200/80">
+                            <label class="flex items-center justify-between gap-2 text-xs font-bold text-indigo-900">
+                                <span>What-If Review Accuracy (%):</span>
+                                <input type="number" min="35" max="95" value="${state.calForecastCustomAccPct}" onchange="window.setCalForecastCustomRate('acc', this.value)" class="w-20 px-2 py-1 rounded-lg bg-white border border-indigo-300 font-mono font-black text-center text-indigo-800" />
+                            </label>
+                            <label class="flex items-center justify-between gap-2 text-xs font-bold text-indigo-900">
+                                <span>What-If New → Perfect L4 (%):</span>
+                                <input type="number" min="0" max="80" value="${state.calForecastCustomNewPerfPct}" onchange="window.setCalForecastCustomRate('newPerf', this.value)" class="w-20 px-2 py-1 rounded-lg bg-white border border-indigo-300 font-mono font-black text-center text-emerald-700" />
+                            </label>
+                        </div>
+                        ` : ''}
+                    </div>
+                </div>
+
+                <!-- Summary KPI Strip (Today -> Feb 14) -->
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div class="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm">
+                        <span class="text-[10px] font-black uppercase tracking-wider text-slate-400 block">${isRaw ? 'Avg Raw Scheduled' : 'Avg Daily Review Quota'}</span>
+                        <div class="text-2xl font-black font-mono text-purple-700 mt-0.5">${isRaw ? fc.avgRawScheduled : fc.avgDailyReview}<span class="text-xs font-bold text-slate-400">/day</span></div>
+                        <span class="text-[10px] font-bold text-slate-500 block mt-0.5">${isRaw ? 'Current vault schedule only' : `Base ${fc.avgBaseReview} + New-Wave +${fc.avgFromNewReview}`}</span>
+                    </div>
+                    <div class="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm">
+                        <span class="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Peak Review Day</span>
+                        <div class="text-2xl font-black font-mono text-rose-600 mt-0.5">${isRaw ? (fc.peakRawDay ? fc.peakRawDay.rawScheduled : 0) : (fc.peakDay ? fc.peakDay.totalReview : 0)}</div>
+                        <span class="text-[10px] font-bold text-slate-500 block mt-0.5">on ${isRaw ? (fc.peakRawDay ? fmtDateShort(fc.peakRawDay.dateKey) : '—') : (fc.peakDay ? fmtDateShort(fc.peakDay.dateKey) : '—')}</span>
+                    </div>
+                    <div class="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm">
+                        <span class="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Total New Cards (${fmtDateShort(fc.newStartKey)}–${fmtDateShort(fc.newEndKey)})</span>
+                        <div class="text-2xl font-black font-mono text-blue-600 mt-0.5">+${fc.totalNewAdded.toLocaleString()}</div>
+                        <span class="text-[10px] font-bold text-slate-500 block mt-0.5">Base cards → ${fc.projectedTotalBaseCards.toLocaleString()} (${fc.existingNewCount} ready in vault)</span>
+                    </div>
+                    <div class="p-4 rounded-2xl bg-white border border-slate-200 shadow-sm">
+                        <span class="text-[10px] font-black uppercase tracking-wider text-slate-400 block">Avg Est. Daily Time</span>
+                        <div class="text-2xl font-black font-mono text-emerald-600 mt-0.5">${fmtTime(fc.avgDailyMinutes)}<span class="text-xs font-bold text-slate-400">/day</span></div>
+                        <span class="text-[10px] font-bold text-slate-500 block mt-0.5">${fc.totalDays} days tracked → Feb 14</span>
+                    </div>
+                </div>
+
+                <!-- Color Legend -->
+                <div class="flex items-center justify-between gap-2 flex-wrap px-2 text-[11px] font-bold text-slate-500">
+                    <div class="flex items-center gap-3 flex-wrap">
+                        <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-emerald-400 inline-block"></span> ≤150 Light</span>
+                        <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-blue-400 inline-block"></span> 151–300 Steady</span>
+                        <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block"></span> 301–450 Heavy</span>
+                        <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block"></span> 451+ Peak</span>
+                    </div>
+                    <div class="flex items-center gap-2 text-[10px]">
+                        <span>Bar: <b class="text-rose-600">L1</b> • <b class="text-amber-600">L2</b> • <b class="text-emerald-600">L3+</b></span>
+                    </div>
+                </div>
+
+                ${selectedDrilldownHtml}
+
+                <!-- Sun-Sat Monthly Calendar Grids up to Feb 14, 2027 -->
+                ${calendarsHtml}
+            </div>`;
+        }
+
         function renderForecast() {
+            const topTabToggleHtml = `
+                <div class="flex bg-slate-100 p-1 rounded-2xl w-fit mx-auto gap-1 border border-slate-200">
+                    <button type="button" onclick="window.setForecastTab('calendar')" class="px-4 md:px-6 py-2 rounded-xl font-extrabold text-xs md:text-sm transition-all flex items-center gap-1.5 ${state.forecastTab !== 'classic' ? 'bg-white shadow-sm text-purple-700' : 'text-slate-500 hover:text-slate-700'}">
+                        <i class="ph-fill ph-calendar-dots text-base"></i> Feb 14 Quota Calendar &amp; Forecaster
+                    </button>
+                    <button type="button" onclick="window.setForecastTab('classic')" class="px-4 md:px-6 py-2 rounded-xl font-extrabold text-xs md:text-sm transition-all flex items-center gap-1.5 ${state.forecastTab === 'classic' ? 'bg-white shadow-sm text-purple-700' : 'text-slate-500 hover:text-slate-700'}">
+                        <i class="ph-fill ph-crystal-ball text-base"></i> Classic Mastery Simulator
+                    </button>
+                </div>
+            `;
+
+            if (state.forecastTab !== 'classic') {
+                return `
+                <div class="max-w-7xl mx-auto p-4 md:p-6 space-y-6 fade-in zoom-in">
+                    <div class="text-center space-y-2">
+                        <div class="inline-block p-3 bg-purple-100 text-purple-600 rounded-full mb-1"><i class="ph-fill ph-calendar-dots text-3xl"></i></div>
+                        <h1 class="text-2xl md:text-3xl font-extrabold text-slate-800">Quota Calendar &amp; Review Forecaster</h1>
+                        <p class="text-slate-500 text-xs md:text-sm max-w-2xl mx-auto">Kita lahat ng magiging daily review quota mo hanggang <b class="text-purple-700">Feb 14, 2027</b> — at i-simulate ang impact ng daily New Cards gamit mismo ang <b class="text-indigo-700">actual promotion rates</b> mo!</p>
+                    </div>
+
+                    ${topTabToggleHtml}
+                    ${state.isOwnerUnlocked ? renderLockedInFeb2027Widget() : ''}
+                    ${renderFeb14QuotaCalendarSection()}
+                </div>
+                `;
+            }
+
             let optionsHtml = `<option value="all" ${state.forecastFolderId === 'all' ? 'selected' : ''}>All Sets</option>`;
             state.folders.forEach(f => {
                 optionsHtml += `<option value="${f.id}" ${state.forecastFolderId === f.id ? 'selected' : ''}>${escapeHTML(f.name)}</option>`;
@@ -15475,12 +16180,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
             return `
             <div class="max-w-7xl mx-auto p-4 md:p-6 space-y-6 fade-in zoom-in">
-                <div class="text-center mb-8 space-y-2">
+                <div class="text-center mb-6 space-y-2">
                     <div class="inline-block p-3 bg-purple-100 text-purple-600 rounded-full mb-2"><i class="ph-fill ph-crystal-ball text-4xl"></i></div>
                     <h1 class="text-3xl font-extrabold text-slate-800">Actual Forecast & Workload</h1>
                     <p class="text-slate-500 text-sm max-w-2xl mx-auto">Simulate your journey until all cards reach Level 5 Mastery (capped at 1 year). This visualizer assumes a <span class="font-bold text-purple-600 bg-purple-50 px-2 py-0.5 rounded">Dynamic Level-Weighted Pass Rate</span> (60% to 90%) on your daily reviews.</p>
                 </div>
 
+                ${topTabToggleHtml}
                 ${state.isOwnerUnlocked ? renderLockedInFeb2027Widget() : ''}
 
                 ${modeToggleHtml}
