@@ -7915,6 +7915,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             voiceViewStage: 'question', // 'question' (Full-Screen Question) | 'choices' (Minimized Question + Full Choices)
             voiceManualViewOverride: null, // null (auto-follow TTS) | 'question' | 'choices' (manual toggle)
             activeSpeakTarget: null, // null | 'question' | 'A' | 'B' | 'C' | 'D' | 'feedback'
+            activeQuestionWordIdx: -1, // Word-by-word karaoke cursor on Question (-1 = inactive)
+            questionWordTotal: 0,
+            wordSyncTimer: null,
             voiceSupported: false,
             voiceListening: false,
             voicePaused: false,
@@ -8444,6 +8447,198 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
         }
 
+        function clearCloseEyeWordSyncTimer() {
+            if (closeEyeState.wordSyncTimer) {
+                clearInterval(closeEyeState.wordSyncTimer);
+                closeEyeState.wordSyncTimer = null;
+            }
+        }
+
+        function buildWordWrappedQuestionHtml(rawStem) {
+            const text = String(rawStem || '');
+            // Preserve LaTeX equations as atomic tokens so KaTeX renders cleanly alongside word-by-word spans!
+            const tokenRegex = /(\$\$[\s\S]*?\$\$|\$[^$\n]+\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|\r?\n|[ \t]+|[^\s$]+)/g;
+            let idx = 0;
+            const parts = [];
+            let m;
+            while ((m = tokenRegex.exec(text)) !== null) {
+                const tok = m[0];
+                if (/^\r?\n$/.test(tok)) {
+                    parts.push('<br />');
+                } else if (/^[ \t]+$/.test(tok)) {
+                    parts.push(tok);
+                } else {
+                    parts.push(`<span class="ce-q-word transition-colors duration-75" data-widx="${idx}">${escapeHTML(tok)}</span>`);
+                    idx++;
+                }
+            }
+            return { html: parts.join(''), wordCount: idx };
+        }
+
+        function applyCloseEyeQuestionWordHighlight(activeIdx) {
+            closeEyeState.activeQuestionWordIdx = activeIdx;
+            const stageEl = document.getElementById('close-eye-voice-stage');
+            if (!stageEl) return;
+            const spans = stageEl.querySelectorAll('.ce-q-word');
+            if (!spans || spans.length === 0) return;
+            const isActive = typeof activeIdx === 'number' && activeIdx >= 0;
+            for (let i = 0; i < spans.length; i++) {
+                const sp = spans[i];
+                if (!isActive) {
+                    sp.className = 'ce-q-word transition-colors duration-75 text-slate-100';
+                } else if (i === activeIdx) {
+                    sp.className = 'ce-q-word transition-colors duration-75 bg-cyan-400 text-slate-950 px-1 -mx-0.5 rounded-md font-black shadow-sm';
+                    try { sp.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (e) {}
+                } else if (i < activeIdx) {
+                    sp.className = 'ce-q-word transition-colors duration-75 text-slate-100';
+                } else {
+                    sp.className = 'ce-q-word transition-colors duration-75 text-slate-400';
+                }
+            }
+        }
+
+        window.copyCloseEyeCardQA = async (e) => {
+            if (e) e.stopPropagation();
+            const S = closeEyeState;
+            let stem = '', options = [], correctLetter = '', correctText = '', trueAnswer = '';
+
+            if (S.phase === 'RESULT_FEEDBACK' && S.lastResult && Array.isArray(S.lastResult.options)) {
+                stem = S.lastResult.rawStem || '';
+                options = S.lastResult.options;
+                correctLetter = S.lastResult.correctLetter || '';
+                correctText = S.lastResult.correctRawText || S.lastResult.correctText || '';
+                trueAnswer = S.lastResult.trueAnswer || '';
+            } else {
+                const data = getCloseEyeCurrentCardSpokenData();
+                if (!data || !data.isMcq) {
+                    showToast("No active question to copy.", "error");
+                    return;
+                }
+                stem = data.rawStem || '';
+                options = data.options || [];
+                const corr = options.find(o => o.isCorrect);
+                correctLetter = corr ? corr.displayLetter : '';
+                correctText = corr ? corr.rawText : (data.card && data.card.answer ? data.card.answer : '');
+                trueAnswer = (data.card && data.card.isErroneous && data.card.trueAnswer) ? data.card.trueAnswer : '';
+            }
+
+            const choicesBlock = options.map(o => `${o.displayLetter}. ${o.rawText}`).join('\n');
+            const copyPayload = [
+                `Question:\n${stem}`,
+                choicesBlock ? `\nChoices:\n${choicesBlock}` : '',
+                `\nCorrect Answer:\n${correctLetter ? `${correctLetter}. ` : ''}${correctText}`,
+                trueAnswer ? `\nTrue Answer (Erroneous Note): ${trueAnswer}` : ''
+            ].filter(Boolean).join('\n');
+
+            let copied = false;
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(copyPayload);
+                    copied = true;
+                }
+            } catch (err) {}
+            if (!copied) {
+                try {
+                    const ta = document.createElement('textarea');
+                    ta.value = copyPayload;
+                    ta.style.cssText = 'position:fixed;opacity:0;left:-9999px;top:0;';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    copied = document.execCommand('copy');
+                    ta.remove();
+                } catch (err) {}
+            }
+
+            if (copied) {
+                playCloseEyeTone('tap_choice');
+                safeHaptic(18);
+                showToast("📋 Copied Question, Choices & Correct Answer!");
+                const btn = document.getElementById('ce-copy-qa-btn');
+                if (btn) {
+                    const prev = btn.innerHTML;
+                    btn.innerHTML = '<i class="ph-bold ph-check text-xs"></i> Copied!';
+                    setTimeout(() => { if (btn && btn.isConnected) btn.innerHTML = prev; }, 1400);
+                }
+            } else {
+                showToast("Copy failed — browser blocked clipboard access.", "error");
+            }
+        };
+
+        window.closeEyeUpgradeToPerfect = (e) => {
+            if (e) e.stopPropagation();
+            upgradeLastCloseEyeIntakeToPerfect(true);
+        };
+
+        window.closeEyeAdvanceNext = (e) => {
+            if (e) e.stopPropagation();
+            playCloseEyeTone('tap_choice');
+            safeHaptic(18);
+            advanceCloseEyeFromResultFeedback();
+        };
+
+        window.closeEyeInstantIntakeGrade = (gradeMode, e) => {
+            if (e) e.stopPropagation();
+            const S = closeEyeState;
+            if (!S.active || S.phase !== 'READING_CARD') return;
+            if (!state.sessionData || state.sessionData.type !== 'intake') return;
+            const data = getCloseEyeCurrentCardSpokenData();
+            if (!data || !data.isMcq) return;
+            const correctOpt = data.options.find(o => o.isCorrect) || data.options[0];
+            if (!correctOpt) return;
+            stopCloseEyeSpeech();
+            if (gradeMode === 'perfect') {
+                // Direct 1-tap Perfect (Lvl 4 • +15d) on New Intake!
+                const answeredCardId = data.card.id;
+                const gradeRes = window.handleAnswer('perfect', { fromCloseEye: true }) || { newLevel: 4, sessionFinishedNow: false, newlyLocked: false };
+                S.cardsDoneCount++;
+                S.cardsCorrectCount++;
+                S.cardsPerfectCount = (S.cardsPerfectCount || 0) + 1;
+                S.lastResult = {
+                    cardId: answeredCardId,
+                    isIntake: true,
+                    isCorrect: true,
+                    upgradedToPerfect: true,
+                    chosenLetter: correctOpt.displayLetter,
+                    correctLetter: correctOpt.displayLetter,
+                    correctText: correctOpt.cleanText,
+                    correctRawText: correctOpt.rawText,
+                    rawStem: data.rawStem || '',
+                    options: data.options.map(o => ({ displayLetter: o.displayLetter, rawText: o.rawText, isCorrect: o.isCorrect })),
+                    prevLevel: 0,
+                    newLevel: 4,
+                    wasLeech: false,
+                    nowLeech: false,
+                    leechTamed: false,
+                    nowIncorrect: 0,
+                    nowCorrect: 1,
+                    isErroneous: Boolean(data.card.isErroneous),
+                    trueAnswer: data.card.trueAnswer || '',
+                    newlyLocked: Boolean(gradeRes.newlyLocked),
+                    sessionFinishedNow: Boolean(gradeRes.sessionFinishedNow)
+                };
+                S.phase = 'RESULT_FEEDBACK';
+                S.voiceManualViewOverride = null;
+                S.voiceViewStage = 'choices';
+                playCloseEyeTone('perfect');
+                safeHaptic([40, 30, 40, 30, 80]);
+                updateCloseEyeDOM();
+                const finishInst = () => {
+                    if (S.autoAdvanceTimer) { clearTimeout(S.autoAdvanceTimer); S.autoAdvanceTimer = null; }
+                    if (!S.active || S.phase !== 'RESULT_FEEDBACK' || !S.lastResult || S.lastResult.cardId !== answeredCardId) return;
+                    advanceCloseEyeFromResultFeedback();
+                };
+                speakCloseEye([{ text: 'Perfect! Level 4!', target: correctOpt.displayLetter, stage: 'choices' }], () => {
+                    if (!S.active || S.phase !== 'RESULT_FEEDBACK' || !S.lastResult || S.lastResult.cardId !== answeredCardId) return;
+                    if (S.autoAdvanceTimer) clearTimeout(S.autoAdvanceTimer);
+                    S.autoAdvanceTimer = setTimeout(finishInst, 250);
+                });
+                S.autoAdvanceTimer = setTimeout(finishInst, 2400);
+            } else {
+                // Direct 1-tap Level 1 (+1d) on New Intake -> shows answer & lets user tap Next or upgrade to Perfect!
+                lockCloseEyeAnswer(correctOpt.displayLetter, data, correctOpt);
+            }
+        };
+
         window.setCloseEyeVoiceViewStage = (stage, e) => {
             if (e) e.stopPropagation();
             const S = closeEyeState;
@@ -8565,6 +8760,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             closeEyeState.ttsRun++;
             closeEyeState.isSpeaking = false;
             closeEyeState.activeSpeakTarget = null;
+            closeEyeState.activeQuestionWordIdx = -1;
+            clearCloseEyeWordSyncTimer();
             stopCloseEyeVoiceRecognition();
             if (closeEyeState.keepAliveTimer) {
                 clearInterval(closeEyeState.keepAliveTimer);
@@ -8585,15 +8782,29 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 const rawText = isObj ? seg.text : seg;
                 const target = isObj ? (seg.target || null) : null;
                 const stage = isObj ? (seg.stage || null) : null;
+                const isStem = isObj ? Boolean(seg.isStem) : false;
                 const text = String(rawText || '').replace(/\s+/g, ' ').trim();
                 if (!text) return;
                 if (text.length <= 155) {
-                    chunks.push({ text, target, stage });
+                    chunks.push({ text, target, stage, isStem });
                 } else {
                     const parts = text.match(/[^.!?]+[.!?]*/g) || [text];
-                    parts.forEach(p => { if (p.trim()) chunks.push({ text: p.trim(), target, stage }); });
+                    parts.forEach(p => { if (p.trim()) chunks.push({ text: p.trim(), target, stage, isStem }); });
                 }
             });
+
+            // Map each isStem chunk proportionally onto displayed Question words so word-by-word karaoke stays synced even when AI TTS expands numbers/units!
+            const stemChunks = chunks.filter(c => c.isStem);
+            if (stemChunks.length > 0) {
+                const totalStemChars = Math.max(1, stemChunks.reduce((sum, c) => sum + c.text.length, 0));
+                let accChars = 0;
+                stemChunks.forEach(c => {
+                    c.stemRatioStart = accChars / totalStemChars;
+                    accChars += c.text.length;
+                    c.stemRatioEnd = accChars / totalStemChars;
+                });
+            }
+
             closeEyeState.lastSpokenBanner = chunks.map(c => c.text).join(' • ');
             if (chunks.length === 0) {
                 if (onComplete) onComplete();
@@ -8605,6 +8816,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     closeEyeState.voiceViewStage = lastStageChunk.stage;
                 }
                 closeEyeState.activeSpeakTarget = null;
+                closeEyeState.activeQuestionWordIdx = -1;
                 updateCloseEyeDOM();
                 if (onComplete) setTimeout(onComplete, 400);
                 return;
@@ -8629,10 +8841,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
             let idx = 0;
             const speakNext = () => {
+                clearCloseEyeWordSyncTimer();
                 if (!closeEyeState.active || myRun !== closeEyeState.ttsRun) return;
                 if (idx >= chunks.length) {
                     closeEyeState.isSpeaking = false;
                     closeEyeState.activeSpeakTarget = null;
+                    closeEyeState.activeQuestionWordIdx = -1;
                     if (closeEyeState.keepAliveTimer) {
                         clearInterval(closeEyeState.keepAliveTimer);
                         closeEyeState.keepAliveTimer = null;
@@ -8647,10 +8861,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 }
                 const curChunk = chunks[idx];
                 closeEyeState.activeSpeakTarget = curChunk.target || null;
+                if (!curChunk.isStem) closeEyeState.activeQuestionWordIdx = -1;
                 if (curChunk.stage && !closeEyeState.voiceManualViewOverride) {
                     closeEyeState.voiceViewStage = curChunk.stage;
                 }
                 updateCloseEyeDOM();
+
                 try {
                     const utt = new SpeechSynthesisUtterance(curChunk.text);
                     if (chosenVoice) {
@@ -8661,20 +8877,65 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     }
                     utt.rate = rate;
                     utt.pitch = 1.0;
+
+                    // Hybrid Word-by-Word Karaoke Sync for Question Stem (Exact onboundary on Desktop + Adaptive Pace Fallback on Android Chrome!)
+                    if (curChunk.isStem && closeEyeState.voiceEnabled) {
+                        const totalDisplayWords = Math.max(1, closeEyeState.questionWordTotal || 1);
+                        const wStart = Math.min(totalDisplayWords - 1, Math.floor((curChunk.stemRatioStart || 0) * totalDisplayWords));
+                        const wEnd = Math.max(wStart, Math.min(totalDisplayWords - 1, Math.ceil((curChunk.stemRatioEnd || 1) * totalDisplayWords) - 1));
+                        const spanCount = Math.max(1, wEnd - wStart + 1);
+                        let gotNativeBoundary = false;
+
+                        applyCloseEyeQuestionWordHighlight(wStart);
+
+                        utt.onboundary = (ev) => {
+                            if (myRun !== closeEyeState.ttsRun || !closeEyeState.active) return;
+                            if (ev && typeof ev.charIndex === 'number') {
+                                gotNativeBoundary = true;
+                                clearCloseEyeWordSyncTimer();
+                                const frac = Math.max(0, Math.min(0.999, ev.charIndex / Math.max(1, curChunk.text.length)));
+                                const mappedIdx = Math.min(wEnd, wStart + Math.floor(frac * spanCount));
+                                applyCloseEyeQuestionWordHighlight(mappedIdx);
+                            }
+                        };
+
+                        // Adaptive fallback timer if engine doesn't emit onboundary (e.g. Android Chrome / Google cloud voices)
+                        const spokenWords = curChunk.text.split(/\s+/).filter(Boolean);
+                        const punctPauses = (curChunk.text.match(/[,;:—–]/g) || []).length * 140 + (curChunk.text.match(/[.!?]/g) || []).length * 220;
+                        const estDurMs = Math.max(450, Math.round(((spokenWords.length * 360 + punctPauses) / rate)));
+                        const chunkStartTs = Date.now();
+                        closeEyeState.wordSyncTimer = setInterval(() => {
+                            if (gotNativeBoundary || myRun !== closeEyeState.ttsRun || !closeEyeState.active) {
+                                clearCloseEyeWordSyncTimer();
+                                return;
+                            }
+                            const elapsed = Date.now() - chunkStartTs;
+                            const frac = Math.max(0, Math.min(0.999, elapsed / estDurMs));
+                            const mappedIdx = Math.min(wEnd, wStart + Math.floor(frac * spanCount));
+                            if (mappedIdx !== closeEyeState.activeQuestionWordIdx) {
+                                applyCloseEyeQuestionWordHighlight(mappedIdx);
+                            }
+                        }, 65);
+                    }
+
                     utt.onend = () => {
+                        clearCloseEyeWordSyncTimer();
                         if (myRun !== closeEyeState.ttsRun) return;
                         idx++;
                         speakNext();
                     };
                     utt.onerror = () => {
+                        clearCloseEyeWordSyncTimer();
                         if (myRun !== closeEyeState.ttsRun) return;
                         idx++;
                         speakNext();
                     };
                     window.speechSynthesis.speak(utt);
                 } catch (e) {
+                    clearCloseEyeWordSyncTimer();
                     closeEyeState.isSpeaking = false;
                     closeEyeState.activeSpeakTarget = null;
+                    closeEyeState.activeQuestionWordIdx = -1;
                     updateCloseEyeDOM();
                 }
             };
@@ -8755,12 +9016,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
             const qNum = state.currentCardIndex + 1;
             const segs = [];
-            if (prefix) segs.push({ text: prefix, target: 'question', stage: 'question' });
-            else if (isIntake) segs.push({ text: `New card. ${state.sessionData.queue.length} left.`, target: 'question', stage: 'question' });
-            else segs.push({ text: `Question ${qNum}.`, target: 'question', stage: 'question' });
-            segs.push({ text: data.stem, target: 'question', stage: 'question' });
+            if (prefix) segs.push({ text: prefix, target: 'question', stage: 'question', isStem: false });
+            else if (isIntake) segs.push({ text: `New card. ${state.sessionData.queue.length} left.`, target: 'question', stage: 'question', isStem: false });
+            else segs.push({ text: `Question ${qNum}.`, target: 'question', stage: 'question', isStem: false });
+            segs.push({ text: data.stem, target: 'question', stage: 'question', isStem: true });
             data.options.forEach(o => {
-                segs.push({ text: `Choice ${o.displayLetter}. ${o.cleanText}`, target: o.displayLetter, stage: 'choices' });
+                segs.push({ text: `Choice ${o.displayLetter}. ${o.cleanText}`, target: o.displayLetter, stage: 'choices', isStem: false });
             });
             speakCloseEye(segs);
         }
@@ -8771,8 +9032,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             closeEyeState.voiceManualViewOverride = null;
             closeEyeState.voiceViewStage = 'question';
             speakCloseEye([
-                { text: prefix, target: 'question', stage: 'question' },
-                { text: data.stem, target: 'question', stage: 'question' }
+                { text: prefix, target: 'question', stage: 'question', isStem: false },
+                { text: data.stem, target: 'question', stage: 'question', isStem: true }
             ]);
         }
 
@@ -8860,14 +9121,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
         }
 
-        function canCloseEyeUpgradeToPerfect() {
+        function canCloseEyeUpgradeToPerfect(allowWrongIntake = false) {
             const S = closeEyeState;
             return Boolean(
                 S.active &&
                 S.phase === 'RESULT_FEEDBACK' &&
                 S.lastResult &&
                 S.lastResult.isIntake &&
-                S.lastResult.isCorrect &&
+                (allowWrongIntake || S.lastResult.isCorrect) &&
                 !S.lastResult.upgradedToPerfect &&
                 S.lastResult.cardId
             );
@@ -8901,8 +9162,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
         }
 
-        function upgradeLastCloseEyeIntakeToPerfect() {
-            if (!canCloseEyeUpgradeToPerfect()) return false;
+        function upgradeLastCloseEyeIntakeToPerfect(allowWrongIntake = false) {
+            if (!canCloseEyeUpgradeToPerfect(allowWrongIntake)) return false;
             const S = closeEyeState;
             const r = S.lastResult;
             const upgradedCardId = r.cardId;
@@ -8962,7 +9223,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const isCorrect = Boolean(opt.isCorrect);
             const correctOpt = data.options.find(o => o.isCorrect) || opt;
             const answeredCardId = data.card.id;
+            const prevLevel = Number(data.card.level) || 0;
+            const wasLeech = isActiveLeechCard(data.card);
             const gradeRes = window.handleAnswer(isCorrect ? 'correct' : 'wrong', { fromCloseEye: true }) || { newLevel: isCorrect ? (isIntake ? 1 : 2) : 1, sessionFinishedNow: false, newlyLocked: false };
+            const freshCard = state.terms.find(t => t.id === answeredCardId) || data.card;
+            const nowLeech = isActiveLeechCard(freshCard);
+            const nowIncorrect = Number(freshCard.incorrect) || 0;
+            const nowCorrect = Number(freshCard.correct) || 0;
+            const leechTamed = Boolean(!isIntake && wasLeech && isCorrect && (Number(gradeRes.newLevel) || 0) >= 3);
 
             S.cardsDoneCount++;
             if (isCorrect) S.cardsCorrectCount++;
@@ -8977,7 +9245,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 correctRawText: correctOpt.rawText,
                 rawStem: data.rawStem || '',
                 options: data.options.map(o => ({ displayLetter: o.displayLetter, rawText: o.rawText, isCorrect: o.isCorrect })),
+                prevLevel,
                 newLevel: gradeRes.newLevel,
+                wasLeech,
+                nowLeech,
+                leechTamed,
+                nowIncorrect,
+                nowCorrect,
+                isErroneous: Boolean(freshCard.isErroneous),
+                trueAnswer: freshCard.trueAnswer || '',
                 newlyLocked: gradeRes.newlyLocked,
                 sessionFinishedNow: gradeRes.sessionFinishedNow
             };
@@ -9746,28 +10022,85 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     const qSnippet = qTextRaw.length > 95 ? qTextRaw.slice(0, 95) + '…' : qTextRaw;
                     const vNextWord = isStealthPack ? 'Alright' : 'Next';
 
+                    const copyBtnHtml = `
+                        <button type="button" id="ce-copy-qa-btn" onclick="window.copyCloseEyeCardQA(event)" class="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-cyan-500/40 font-extrabold text-[11px] flex items-center gap-1 shrink-0 transition-all active:scale-95" title="1-Click Copy Question + Choices + Correct Answer">
+                            <i class="ph-bold ph-copy text-xs"></i> Copy Q+A
+                        </button>
+                    `;
+
+                    // Compact Post-Answer Card Status Pill (Level + Leech Status — Review & Intake!)
+                    const buildPostAnswerStatusPills = () => {
+                        if (S.phase !== 'RESULT_FEEDBACK' || !S.lastResult) return '';
+                        const r = S.lastResult;
+                        const pills = [];
+                        if (r.isIntake) {
+                            if (r.upgradedToPerfect) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-amber-950/80 text-amber-300 border border-amber-500/70 text-[10px] font-black">⭐ Perfect • Lvl 4 (+15d)</span>`);
+                            } else {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-blue-950/80 text-blue-300 border border-blue-500/70 text-[10px] font-black">📘 New → Lvl 1 (+1d)</span>`);
+                            }
+                        } else {
+                            const nextInt = (typeof INTERVALS !== 'undefined' && INTERVALS[r.newLevel]) ? INTERVALS[r.newLevel] : 1;
+                            if (r.newlyLocked) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-amber-950/80 text-amber-300 border border-amber-400 text-[10px] font-black">🔒 Locked Feb 2027 (Lvl ${r.newLevel})</span>`);
+                            } else if (r.isCorrect) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-emerald-950/80 text-emerald-300 border border-emerald-500/70 text-[10px] font-black">📈 Lvl ${r.prevLevel} → Lvl ${r.newLevel} (+${nextInt}d)</span>`);
+                            } else {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-rose-950/80 text-rose-300 border border-rose-500/70 text-[10px] font-black">📉 Lvl ${r.prevLevel} → Lvl 1 (+1d)</span>`);
+                            }
+
+                            if (r.leechTamed) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-black">🏆 LEECH TAMED!</span>`);
+                            } else if (r.nowLeech && (r.nowIncorrect || 0) >= 8) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-fuchsia-950/90 text-fuchsia-300 border border-fuchsia-400 text-[10px] font-black">🔥 CRIT LEECH (${r.nowIncorrect}× missed)</span>`);
+                            } else if (r.nowLeech && (r.nowIncorrect || 0) >= 4) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-rose-950/90 text-rose-300 border border-rose-400 text-[10px] font-black">🔥 HIGH LEECH (${r.nowIncorrect}× missed)</span>`);
+                            } else if (r.nowLeech) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-amber-950/90 text-amber-300 border border-amber-400 text-[10px] font-black">🎯 LEECH (${r.nowIncorrect}× missed)</span>`);
+                            } else if ((r.nowIncorrect || 0) > 0) {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-slate-800 text-amber-300 border border-slate-700 text-[10px] font-bold">${r.nowIncorrect}× missed</span>`);
+                            } else {
+                                pills.push(`<span class="px-2 py-0.5 rounded-lg bg-slate-800 text-emerald-300 border border-slate-700 text-[10px] font-bold">✓ Clean (0 misses)</span>`);
+                            }
+                        }
+                        return `<div class="flex items-center gap-1.5 flex-wrap">${pills.join('')}</div>`;
+                    };
+
                     if (viewStage === 'question') {
                         const isSpeakingQ = speakingTarget === 'question';
+                        const wrappedQ = buildWordWrappedQuestionHtml(qTextRaw);
+                        S.questionWordTotal = wrappedQ.wordCount;
                         voiceStageEl.innerHTML = `
-                            <div class="flex items-center justify-between gap-2 shrink-0">
+                            <div class="flex items-center justify-between gap-2 shrink-0 flex-wrap">
                                 <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider border ${isSpeakingQ ? 'bg-cyan-950/80 text-cyan-300 border-cyan-400 animate-pulse' : 'bg-slate-900 text-slate-300 border-slate-700'}">
                                     <i class="ph-fill ${isSpeakingQ ? 'ph-speaker-high' : 'ph-article'} text-sm"></i>
                                     ${isSpeakingQ ? 'Reading Question…' : 'Full Question'}
                                 </span>
-                                <button type="button" onclick="window.setCloseEyeVoiceViewStage('choices', event)" class="px-3 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 text-indigo-200 border border-indigo-500/70 font-extrabold text-xs flex items-center gap-1.5 transition-all active:scale-95">
-                                    <i class="ph-bold ph-eye-slash text-sm"></i> Hide Q / Show Choices
-                                </button>
+                                <div class="flex items-center gap-1.5">
+                                    ${copyBtnHtml}
+                                    <button type="button" onclick="window.setCloseEyeVoiceViewStage('choices', event)" class="px-3 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 text-indigo-200 border border-indigo-500/70 font-extrabold text-xs flex items-center gap-1.5 transition-all active:scale-95">
+                                        <i class="ph-bold ph-eye-slash text-sm"></i> Hide Q / Show Choices
+                                    </button>
+                                </div>
                             </div>
                             <div class="flex-1 flex flex-col justify-center rounded-2xl border-2 p-5 md:p-7 overflow-y-auto custom-scrollbar transition-all duration-300 ${isSpeakingQ ? 'border-cyan-400 bg-cyan-950/35 ring-2 ring-cyan-400/40 shadow-lg' : 'border-slate-700 bg-slate-900/90'}">
-                                <div class="text-base sm:text-xl md:text-2xl font-bold text-slate-100 leading-relaxed whitespace-pre-wrap break-words board-exam-font">
-                                    ${escapeHTML(qTextRaw)}
+                                <div class="text-base sm:text-xl md:text-2xl font-bold text-slate-100 leading-relaxed break-words board-exam-font">
+                                    ${wrappedQ.html}
                                 </div>
                             </div>
                             <div class="flex items-center justify-between gap-2 text-[11px] font-bold text-slate-400 shrink-0 flex-wrap">
-                                <span>${isSpeakingQ ? '🔊 Auto-switching to full choices right after the question…' : `🎙️ Say "${isStealthPack ? 'More choices' : 'Repeat choices'}" or tap Hide Q to view choices`}</span>
-                                <span class="text-cyan-300">${isSpeakingQ ? 'Tap screen = Cut & Speak' : ''}</span>
+                                ${S.phase === 'RESULT_FEEDBACK' ? buildPostAnswerStatusPills() : `<span>${isSpeakingQ ? '🔊 Word-synced TTS • Choices appear right after question…' : `🎙️ Say "${isStealthPack ? 'More choices' : 'Repeat choices'}" or tap Hide Q to view choices`}</span>`}
+                                <div class="flex items-center gap-1.5">
+                                    ${isIntake && S.phase === 'READING_CARD' ? `
+                                    <button type="button" onclick="window.closeEyeInstantIntakeGrade('level1', event)" class="px-2.5 py-1 rounded-lg bg-blue-950/90 hover:bg-blue-900 text-blue-200 border border-blue-500/70 font-extrabold text-[11px] active:scale-95">📘 Level 1 (+1d)</button>
+                                    <button type="button" onclick="window.closeEyeInstantIntakeGrade('perfect', event)" class="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-[11px] active:scale-95">⭐ Perfect (Lvl 4)</button>
+                                    ` : `<span class="text-cyan-300">${isSpeakingQ ? 'Tap screen = Cut & Speak' : ''}</span>`}
+                                </div>
                             </div>
                         `;
+                        if (isSpeakingQ && S.activeQuestionWordIdx >= 0) {
+                            applyCloseEyeQuestionWordHighlight(S.activeQuestionWordIdx);
+                        }
                     } else {
                         const isSpeakingQBg = speakingTarget === 'question';
                         const choicesCardsHtml = CLOSE_EYE_SLOTS.map(slot => {
@@ -9811,39 +10144,64 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             </button>`;
                         }).join('');
 
-                        const feedbackBarHtml = (S.phase === 'RESULT_FEEDBACK' && S.lastResult) ? `
+                        const intakeReadingBarHtml = (isIntake && S.phase === 'READING_CARD') ? `
                             <div class="flex items-center justify-between gap-2 pt-1 shrink-0 flex-wrap">
-                                <span class="text-xs font-extrabold ${S.lastResult.isCorrect ? 'text-emerald-300' : 'text-rose-300'}">
-                                    ${S.lastResult.isCorrect ? `✅ Correct! Say "${vNextWord}"` : `❌ Answer: ${S.lastResult.correctLetter} • Say "${vNextWord}"`}
-                                </span>
+                                <span class="text-[11px] font-bold text-slate-400">New Intake 1-Pass: pick a choice OR promote directly →</span>
                                 <div class="flex items-center gap-2">
-                                    ${canCloseEyeUpgradeToPerfect() ? `
-                                    <button type="button" onclick="event.stopPropagation(); upgradeLastCloseEyeIntakeToPerfect();" class="px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 font-black text-xs flex items-center gap-1 active:scale-95">
-                                        ⭐ Perfect (Lvl 4)
+                                    <button type="button" onclick="window.closeEyeInstantIntakeGrade('level1', event)" class="px-3 py-1.5 rounded-xl bg-blue-950/90 hover:bg-blue-900 text-blue-200 border border-blue-500/70 font-extrabold text-xs active:scale-95">
+                                        📘 Level 1 (+1d)
                                     </button>
-                                    ` : ''}
-                                    <button type="button" onclick="event.stopPropagation(); advanceCloseEyeFromResultFeedback();" class="px-3.5 py-1.5 rounded-xl bg-emerald-500 text-slate-950 font-black text-xs flex items-center gap-1 active:scale-95">
-                                        ▶ ${vNextWord} / Next
+                                    <button type="button" onclick="window.closeEyeInstantIntakeGrade('perfect', event)" class="px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs active:scale-95">
+                                        ⭐ Perfect (Lvl 4 • +15d)
                                     </button>
                                 </div>
                             </div>
                         ` : '';
 
+                        const feedbackBarHtml = (S.phase === 'RESULT_FEEDBACK' && S.lastResult) ? `
+                            <div class="p-2.5 rounded-2xl bg-slate-900/95 border border-slate-700 flex items-center justify-between gap-2.5 shrink-0 flex-wrap">
+                                <div class="space-y-1">
+                                    <div class="text-xs font-extrabold ${S.lastResult.isCorrect ? 'text-emerald-300' : 'text-rose-300'}">
+                                        ${S.lastResult.isCorrect ? `✅ Correct! Say "${vNextWord}"` : `❌ True Answer: ${S.lastResult.correctLetter} • Say "${vNextWord}"`}
+                                    </div>
+                                    ${buildPostAnswerStatusPills()}
+                                </div>
+                                <div class="flex items-center gap-2 flex-wrap">
+                                    ${S.lastResult.isIntake && !S.lastResult.upgradedToPerfect ? `
+                                    <button type="button" onclick="window.closeEyeAdvanceNext(event)" class="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs flex items-center gap-1 active:scale-95 shadow-sm">
+                                        📘 Level 1 (+1d) &amp; Next
+                                    </button>
+                                    <button type="button" onclick="window.closeEyeUpgradeToPerfect(event)" class="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs flex items-center gap-1 active:scale-95 shadow-sm">
+                                        ⭐ Perfect (Lvl 4 • +15d)
+                                    </button>
+                                    ` : `
+                                    <button type="button" onclick="window.closeEyeAdvanceNext(event)" class="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs flex items-center gap-1 active:scale-95 shadow-sm">
+                                        ▶ ${vNextWord} / Next
+                                    </button>
+                                    `}
+                                </div>
+                            </div>
+                        ` : '';
+
                         voiceStageEl.innerHTML = `
-                            <!-- Minimized Question Header (1-Tap Back to Full Question!) -->
-                            <div onclick="window.setCloseEyeVoiceViewStage('question', event)" class="px-3 py-2 rounded-xl border ${isSpeakingQBg ? 'border-cyan-400 bg-cyan-950/40' : 'border-slate-700 bg-slate-900'} flex items-center justify-between gap-2.5 cursor-pointer hover:border-indigo-400 transition-colors shrink-0">
+                            <!-- Minimized Question Header (1-Tap Back to Full Question + Copy Q+A!) -->
+                            <div onclick="window.setCloseEyeVoiceViewStage('question', event)" class="px-3 py-2 rounded-xl border ${isSpeakingQBg ? 'border-cyan-400 bg-cyan-950/40' : 'border-slate-700 bg-slate-900'} flex items-center justify-between gap-2 cursor-pointer hover:border-indigo-400 transition-colors shrink-0">
                                 <div class="min-w-0 flex-1">
                                     <span class="text-[9px] font-black uppercase tracking-wider text-slate-400 block">Minimized Question</span>
                                     <p class="text-xs font-bold text-slate-200 truncate">${escapeHTML(qSnippet)}</p>
                                 </div>
-                                <button type="button" onclick="window.setCloseEyeVoiceViewStage('question', event)" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-500/50 font-extrabold text-[11px] flex items-center gap-1 shrink-0 transition-all active:scale-95">
-                                    <i class="ph-bold ph-arrows-out-simple text-xs"></i> Back Question
-                                </button>
+                                <div class="flex items-center gap-1.5 shrink-0">
+                                    ${copyBtnHtml}
+                                    <button type="button" onclick="window.setCloseEyeVoiceViewStage('question', event)" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-500/50 font-extrabold text-[11px] flex items-center gap-1 transition-all active:scale-95">
+                                        <i class="ph-bold ph-arrows-out-simple text-xs"></i> Back Question
+                                    </button>
+                                </div>
                             </div>
                             <!-- Full-Screen Choices Grid with Live TTS Karaoke Highlight -->
                             <div class="flex-1 grid grid-cols-1 sm:grid-cols-2 gap-2.5 content-stretch">
                                 ${choicesCardsHtml}
                             </div>
+                            ${intakeReadingBarHtml}
                             ${feedbackBarHtml}
                         `;
                     }
