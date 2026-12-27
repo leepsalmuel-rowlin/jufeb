@@ -7174,7 +7174,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {"A": "...", "B": "..."
             s = s.replace(/!\[[^\]]*\]\([^)]+\)/g, ' ').replace(/\[image\]/gi, ' ');
             s = s.replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*(?::?-{2,}:?\s*\|?)?\s*$/gm, ' ');
             s = s.replace(/^\s*#{1,4}\s+/gm, '');
-            s = s.replace(/^\s*\d+\.\s*/, '');
+            s = s.replace(/^\s*\d+\.\s+/, '');
             s = s.replace(/\[Choices\]:?/gi, ' ').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*\n]+)\*/g, '$1').replace(/`([^`]+)`/g, '$1').replace(/---+/g, '. ');
             s = s.replace(/\$\$|\$|\\\(|\\\)|\\\[|\\\]/g, ' ');
             s = s.replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1 over $2');
@@ -8068,16 +8068,21 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 if (/\bmore\s+questions?\b/.test(t)) return { type: 'repeat_question', instant: true };
                 if (/\bmore\s+choices?\b/.test(t)) return { type: 'repeat_choices' };
 
-                // 3. Stealth Next: "Alright" / "All right" (also accepts Next/Continue)
+                // 3. Open Q&A Reveal / Self-Grade commands (active only on non-choice Q&A cards!)
+                if (/\b(?:reveal|show\s+answer|answer|flip)\b/.test(t)) return { type: 'reveal' };
+                if (/\b(?:wrong|incorrect|missed|again|no)\b/.test(t)) return { type: 'grade_wrong' };
+                if (/\b(?:correct|got\s+it|good|right)\b/.test(t) && !/\ball\s+right\b/.test(t)) return { type: 'grade_correct' };
+
+                // 4. Stealth Next: "Alright" / "All right" (also accepts Next/Continue)
                 if (/\b(?:alright|all\s+right|aight|next|continue|level\s*1|level\s*one)\b/.test(t)) return { type: 'next' };
 
-                // 4. Perfect (New Intake Correct -> Level 4)
+                // 5. Perfect (New Intake Correct -> Level 4)
                 if (/\b(?:perfect|awesome|level\s*4|level\s*four)\b/.test(t)) return { type: 'perfect' };
 
-                // 5. Start
+                // 6. Start
                 if (/\b(?:start|begin|go)\b/.test(t)) return { type: 'start' };
 
-                // 6. Pause mic
+                // 7. Pause mic
                 if (/\b(?:pause|hold\s+on|stop\s+listening|mute)\b/.test(t)) return { type: 'pause' };
 
                 return null;
@@ -8101,6 +8106,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 const slot = mapNatoWordToSlot(natoMatches[natoMatches.length - 1][1]);
                 if (slot) return { type: 'select_slot', slot };
             }
+
+            // 4. Open Q&A Reveal / Self-Grade commands
+            if (/\b(?:reveal|show\s+answer|answer|flip)\b/.test(t)) return { type: 'reveal' };
+            if (/\b(?:wrong|incorrect|missed|again|no)\b/.test(t)) return { type: 'grade_wrong' };
+            if (/\b(?:correct|got\s+it|good|right)\b/.test(t) && !/\ball\s+right\b/.test(t)) return { type: 'grade_correct' };
 
             // 4. Confirm / Yes (keep bare "final" separate so "Final Charlie" never cuts off early on interim!)
             if (/\b(?:yes|yeah|yep|confirm)\b/.test(t)) return { type: 'yes' };
@@ -8154,6 +8164,10 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
 
             if (S.phase === 'READING_CARD') {
+                const data = getCloseEyeCurrentCardSpokenData();
+                const isOpenCard = Boolean(data && !data.isMcq);
+                const isIntakeSess = Boolean(state.sessionData && state.sessionData.type === 'intake');
+
                 if (cmd.type === 'repeat_question') {
                     handleCloseEyeTwoFingerTap();
                     return true;
@@ -8161,6 +8175,19 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 if (cmd.type === 'repeat_all') {
                     handleCloseEyeFullRepeat(false);
                     return true;
+                }
+                if (isOpenCard) {
+                    if (cmd.type === 'perfect' && isIntakeSess) {
+                        window.closeEyeInstantIntakeGrade('perfect');
+                        return true;
+                    }
+                    if (cmd.type === 'reveal' || cmd.type === 'next' || cmd.type === 'yes' || cmd.type === 'final_slot' || cmd.type === 'select_slot') {
+                        revealCloseEyeOpenAnswer();
+                        return true;
+                    }
+                    updateCloseEyeDOM();
+                    scheduleCloseEyeVoiceListen(260, false);
+                    return false;
                 }
                 if (cmd.type === 'repeat_choices') {
                     S.selectedSlot = null;
@@ -8172,7 +8199,6 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     return true;
                 }
                 if (cmd.type === 'select_slot') {
-                    const data = getCloseEyeCurrentCardSpokenData();
                     if (!data || !data.isMcq) return false;
                     const opt = data.options.find(o => o.displayLetter === cmd.slot);
                     if (!opt) {
@@ -8190,7 +8216,6 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     return true;
                 }
                 if (cmd.type === 'final_slot') {
-                    const data = getCloseEyeCurrentCardSpokenData();
                     if (!data || !data.isMcq) return false;
                     const opt = data.options.find(o => o.displayLetter === cmd.slot);
                     if (!opt) {
@@ -8204,7 +8229,6 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 }
                 if (cmd.type === 'yes' || cmd.type === 'yes_final_only') {
                     if (S.selectedSlot) {
-                        const data = getCloseEyeCurrentCardSpokenData();
                         const opt = data && data.options ? data.options.find(o => o.displayLetter === S.selectedSlot) : null;
                         if (data && opt) {
                             stopCloseEyeSpeech();
@@ -8214,6 +8238,43 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     } else if (cmd.type === 'yes') {
                         playCloseEyeTone('tap_choice');
                         speakCloseEye([S.voicePack === 'stealth' ? 'Say Monday, Tuesday, Wednesday, or Thursday.' : 'Say Alpha, Bravo, Charlie, or Delta first.']);
+                        return true;
+                    }
+                }
+                updateCloseEyeDOM();
+                scheduleCloseEyeVoiceListen(260, false);
+                return false;
+            }
+
+            if (S.phase === 'OPEN_GRADING') {
+                const isIntakeSess = Boolean(state.sessionData && state.sessionData.type === 'intake');
+                if (cmd.type === 'repeat_question' || cmd.type === 'repeat_choices') {
+                    handleCloseEyeTwoFingerTap();
+                    return true;
+                }
+                if (cmd.type === 'repeat_all') {
+                    handleCloseEyeFullRepeat(false);
+                    return true;
+                }
+                const isLeftSlot = (cmd.type === 'final_slot' || cmd.type === 'select_slot') && (cmd.slot === 'A' || cmd.slot === 'B');
+                const isRightSlot = (cmd.type === 'final_slot' || cmd.type === 'select_slot') && (cmd.slot === 'C' || cmd.slot === 'D');
+
+                if (isIntakeSess) {
+                    if (cmd.type === 'perfect' || isRightSlot) {
+                        gradeCloseEyeOpenCard('perfect');
+                        return true;
+                    }
+                    if (cmd.type === 'next' || cmd.type === 'grade_correct' || cmd.type === 'grade_wrong' || cmd.type === 'yes' || isLeftSlot) {
+                        gradeCloseEyeOpenCard('correct');
+                        return true;
+                    }
+                } else {
+                    if (cmd.type === 'grade_wrong' || isLeftSlot) {
+                        gradeCloseEyeOpenCard('wrong');
+                        return true;
+                    }
+                    if (cmd.type === 'grade_correct' || cmd.type === 'yes' || isRightSlot) {
+                        gradeCloseEyeOpenCard('correct');
                         return true;
                     }
                 }
@@ -8259,12 +8320,19 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
             if (S.phase === 'READING_CARD') {
                 // Complete unambiguous commands -> INSTANT 0ms even under running water / fan noise!
-                if (cmd.type === 'final_slot' || cmd.type === 'repeat_all' || cmd.type === 'repeat_choices') return 0;
+                if (cmd.type === 'final_slot' || cmd.type === 'repeat_all' || cmd.type === 'repeat_choices' || cmd.type === 'reveal') return 0;
+                const curData = getCloseEyeCurrentCardSpokenData();
+                if (curData && !curData.isMcq && (cmd.type === 'next' || cmd.type === 'yes' || cmd.type === 'perfect')) return 0;
                 if (cmd.type === 'yes' && S.selectedSlot) return 0;
                 if (cmd.type === 'yes_final_only' && S.selectedSlot) return 550;
                 // Short non-resetting window so bare "Charlie" / "Repeat" fire in ~0.4s without waiting for silence!
                 // Complete 2-word Stealth "More question" has cmd.instant = true -> 0ms!
                 if (cmd.type === 'select_slot') return 380;
+                if (cmd.type === 'repeat_question') return cmd.instant ? 0 : 520;
+                return -1;
+            }
+            if (S.phase === 'OPEN_GRADING') {
+                if (cmd.type === 'grade_wrong' || cmd.type === 'grade_correct' || cmd.type === 'perfect' || cmd.type === 'next' || cmd.type === 'yes' || cmd.type === 'final_slot' || cmd.type === 'select_slot' || cmd.type === 'repeat_all' || cmd.type === 'repeat_choices') return 0;
                 if (cmd.type === 'repeat_question') return cmd.instant ? 0 : 520;
                 return -1;
             }
@@ -8502,15 +8570,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const S = closeEyeState;
             let stem = '', options = [], correctLetter = '', correctText = '', trueAnswer = '';
 
-            if (S.phase === 'RESULT_FEEDBACK' && S.lastResult && Array.isArray(S.lastResult.options)) {
+            if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
                 stem = S.lastResult.rawStem || '';
-                options = S.lastResult.options;
+                options = Array.isArray(S.lastResult.options) ? S.lastResult.options : [];
                 correctLetter = S.lastResult.correctLetter || '';
                 correctText = S.lastResult.correctRawText || S.lastResult.correctText || '';
                 trueAnswer = S.lastResult.trueAnswer || '';
             } else {
                 const data = getCloseEyeCurrentCardSpokenData();
-                if (!data || !data.isMcq) {
+                if (!data || !data.rawStem) {
                     showToast("No active question to copy.", "error");
                     return;
                 }
@@ -8518,7 +8586,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 options = data.options || [];
                 const corr = options.find(o => o.isCorrect);
                 correctLetter = corr ? corr.displayLetter : '';
-                correctText = corr ? corr.rawText : (data.card && data.card.answer ? data.card.answer : '');
+                correctText = corr ? corr.rawText : (data.rawAnswer || (data.card && data.card.answer ? data.card.answer : ''));
                 trueAnswer = (data.card && data.card.isErroneous && data.card.trueAnswer) ? data.card.trueAnswer : '';
             }
 
@@ -8579,10 +8647,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         window.closeEyeInstantIntakeGrade = (gradeMode, e) => {
             if (e) e.stopPropagation();
             const S = closeEyeState;
-            if (!S.active || S.phase !== 'READING_CARD') return;
+            if (!S.active || (S.phase !== 'READING_CARD' && S.phase !== 'OPEN_GRADING')) return;
             if (!state.sessionData || state.sessionData.type !== 'intake') return;
             const data = getCloseEyeCurrentCardSpokenData();
-            if (!data || !data.isMcq) return;
+            if (!data) return;
+            if (!data.isMcq) {
+                gradeCloseEyeOpenCard(gradeMode === 'perfect' ? 'perfect' : 'correct');
+                return;
+            }
             const correctOpt = data.options.find(o => o.isCorrect) || data.options[0];
             if (!correctOpt) return;
             stopCloseEyeSpeech();
@@ -8639,6 +8711,16 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             }
         };
 
+        window.closeEyeRevealOpenAnswer = (e) => {
+            if (e) e.stopPropagation();
+            revealCloseEyeOpenAnswer();
+        };
+
+        window.closeEyeGradeOpenCard = (outcome, e) => {
+            if (e) e.stopPropagation();
+            gradeCloseEyeOpenCard(outcome);
+        };
+
         window.setCloseEyeVoiceViewStage = (stage, e) => {
             if (e) e.stopPropagation();
             const S = closeEyeState;
@@ -8663,6 +8745,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 return;
             }
             if (S.phase === 'READING_CARD' && S.voiceEnabled && !S.voicePaused && S.isSpeaking) {
+                stopCloseEyeSpeech();
+                S.voiceSilenceCount = 0;
+                safeHaptic(18);
+                startCloseEyeVoiceRecognition(true);
+                updateCloseEyeDOM();
+                return;
+            }
+            if (S.phase === 'OPEN_GRADING' && S.voiceEnabled && !S.voicePaused && S.isSpeaking) {
                 stopCloseEyeSpeech();
                 S.voiceSilenceCount = 0;
                 safeHaptic(18);
@@ -8950,14 +9040,31 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const shuffledOpts = (state.currentShuffledChoices && state.currentShuffledChoices.cardId === card.id && state.currentShuffledChoices.options)
                 ? state.currentShuffledChoices.options
                 : buildShuffledChoicesForCard(card);
-            if (!shuffledOpts || shuffledOpts.length < 2) return { card, isMcq: false, stem: '', options: [], ttsSource: 'local' };
 
             const useTaglish = Boolean(closeEyeState.preferTaglish && card.taglishSimplified && card.taglishSimplified.stem);
             const mode = useTaglish ? 'taglish' : 'orig';
             const cachedScript = useTaglish ? card.ttsScriptTaglish : card.ttsScriptOrig;
             const { stem: origStem, parsedChoices } = parseQuestionAndChoices(card.question);
+            const sourceStem = useTaglish ? card.taglishSimplified.stem : (origStem || card.question || '');
+
+            if (!shuffledOpts || shuffledOpts.length < 2) {
+                const rawAns = card.answer || '';
+                const effectiveAns = (card.isErroneous && card.trueAnswer) ? card.trueAnswer : rawAns;
+                return {
+                    card,
+                    mode,
+                    isMcq: false,
+                    stem: localCleanForTTS(sourceStem),
+                    rawStem: sourceStem,
+                    answer: localCleanForTTS(effectiveAns),
+                    rawAnswer: rawAns,
+                    options: [],
+                    cacheValid: true,
+                    ttsSource: 'local'
+                };
+            }
+
             const tChoicesMap = (useTaglish && card.taglishSimplified.choices) ? card.taglishSimplified.choices : {};
-            const sourceStem = useTaglish ? card.taglishSimplified.stem : origStem;
             const sourceChoicesMap = {};
             (parsedChoices || []).forEach(c => {
                 sourceChoicesMap[c.origLetter] = (useTaglish && tChoicesMap[c.origLetter]) ? tChoicesMap[c.origLetter] : c.text;
@@ -8987,6 +9094,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 isMcq: true,
                 stem: cleanStem,
                 rawStem: sourceStem,
+                answer: '',
+                rawAnswer: card.answer || '',
                 options,
                 cacheValid,
                 ttsSource: (cacheValid && cachedScript.source === 'ai') ? 'ai' : 'local'
@@ -9009,7 +9118,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
         function speakCloseEyeFullCard(prefix = '') {
             const data = getCloseEyeCurrentCardSpokenData();
-            if (!data || !data.isMcq) return;
+            if (!data || !data.rawStem) return;
             closeEyeState.ttsSource = data.ttsSource;
             closeEyeState.voiceManualViewOverride = null;
             closeEyeState.voiceViewStage = 'question';
@@ -9017,24 +9126,151 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const qNum = state.currentCardIndex + 1;
             const segs = [];
             if (prefix) segs.push({ text: prefix, target: 'question', stage: 'question', isStem: false });
-            else if (isIntake) segs.push({ text: `New card. ${state.sessionData.queue.length} left.`, target: 'question', stage: 'question', isStem: false });
-            else segs.push({ text: `Question ${qNum}.`, target: 'question', stage: 'question', isStem: false });
+            else if (isIntake) segs.push({ text: data.isMcq ? `New card. ${state.sessionData.queue.length} left.` : `New Q and A card. ${state.sessionData.queue.length} left.`, target: 'question', stage: 'question', isStem: false });
+            else segs.push({ text: data.isMcq ? `Question ${qNum}.` : `Q and A Question ${qNum}.`, target: 'question', stage: 'question', isStem: false });
             segs.push({ text: data.stem, target: 'question', stage: 'question', isStem: true });
-            data.options.forEach(o => {
-                segs.push({ text: `Choice ${o.displayLetter}. ${o.cleanText}`, target: o.displayLetter, stage: 'choices', isStem: false });
-            });
+            if (data.isMcq) {
+                data.options.forEach(o => {
+                    segs.push({ text: `Choice ${o.displayLetter}. ${o.cleanText}`, target: o.displayLetter, stage: 'choices', isStem: false });
+                });
+            } else if (closeEyeState.cardsDoneCount < 3) {
+                const isVoice = Boolean(closeEyeState.voiceEnabled && !closeEyeState.voicePaused);
+                const revealCue = isVoice
+                    ? ((closeEyeState.voicePack || 'stealth') === 'stealth' ? 'Say Alright or Reveal to hear the answer.' : 'Say Reveal to hear the answer.')
+                    : 'Tap anywhere to reveal the answer.';
+                segs.push({ text: revealCue, target: null, stage: 'question', isStem: false });
+            }
             speakCloseEye(segs);
         }
 
         function speakCloseEyeQuestionOnly(prefix = 'Repeating question.') {
             const data = getCloseEyeCurrentCardSpokenData();
-            if (!data || !data.isMcq) return;
+            if (!data || !data.rawStem) return;
             closeEyeState.voiceManualViewOverride = null;
             closeEyeState.voiceViewStage = 'question';
             speakCloseEye([
                 { text: prefix, target: 'question', stage: 'question', isStem: false },
                 { text: data.stem, target: 'question', stage: 'question', isStem: true }
             ]);
+        }
+
+        function revealCloseEyeOpenAnswer() {
+            const S = closeEyeState;
+            if (!S.active) return;
+            const data = getCloseEyeCurrentCardSpokenData();
+            if (!data || data.isMcq) return;
+            stopCloseEyeSpeech();
+            S.phase = 'OPEN_GRADING';
+            S.voiceManualViewOverride = null;
+            S.voiceViewStage = 'choices';
+            playCloseEyeTone('confirm_ask');
+            safeHaptic([20, 25, 20]);
+            updateCloseEyeDOM();
+
+            const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
+            const isVoice = Boolean(S.voiceEnabled && !S.voicePaused);
+            const isStealth = (S.voicePack || 'stealth') === 'stealth';
+            let gradeCue = '';
+            if (S.cardsDoneCount < 3) {
+                if (isVoice) {
+                    gradeCue = isIntake
+                        ? (isStealth ? ' Say Alright for Level 1, or Perfect for Level 4.' : ' Say Next for Level 1, or Perfect for Level 4.')
+                        : (isStealth ? ' Say Monday for Wrong, or Thursday for Correct.' : ' Say Wrong, or Correct.');
+                } else {
+                    gradeCue = isIntake
+                        ? ' Tap left for Level 1, or right for Perfect.'
+                        : ' Tap left for Wrong, or right for Correct.';
+                }
+            }
+            speakCloseEye([{ text: `Answer. ${data.answer || 'No answer text'}.${gradeCue}`, target: 'answer', stage: 'choices', isStem: false }]);
+        }
+
+        function gradeCloseEyeOpenCard(outcome) {
+            const S = closeEyeState;
+            if (!S.active) return;
+            const data = getCloseEyeCurrentCardSpokenData();
+            if (!data || data.isMcq) return;
+            stopCloseEyeSpeech();
+
+            const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
+            const isPerfect = outcome === 'perfect';
+            const isCorrect = outcome !== 'wrong';
+            const answeredCardId = data.card.id;
+            const prevLevel = Number(data.card.level) || 0;
+            const wasLeech = isActiveLeechCard(data.card);
+            const gradeArg = isPerfect ? 'perfect' : (isCorrect ? 'correct' : 'wrong');
+            const gradeRes = window.handleAnswer(gradeArg, { fromCloseEye: true }) || { newLevel: isPerfect ? 4 : (isCorrect ? (isIntake ? 1 : prevLevel + 1) : 1), sessionFinishedNow: false, newlyLocked: false };
+            const freshCard = state.terms.find(t => t.id === answeredCardId) || data.card;
+            const nowLeech = isActiveLeechCard(freshCard);
+            const nowIncorrect = Number(freshCard.incorrect) || 0;
+            const nowCorrect = Number(freshCard.correct) || 0;
+            const leechTamed = Boolean(!isIntake && wasLeech && isCorrect && (Number(gradeRes.newLevel) || 0) >= 3);
+
+            S.cardsDoneCount++;
+            if (isCorrect) S.cardsCorrectCount++;
+            if (isPerfect) S.cardsPerfectCount = (S.cardsPerfectCount || 0) + 1;
+
+            S.lastResult = {
+                cardId: answeredCardId,
+                isOpenCard: true,
+                isIntake,
+                isCorrect,
+                upgradedToPerfect: isPerfect,
+                chosenLetter: '',
+                correctLetter: '',
+                correctText: data.answer || '',
+                correctRawText: data.rawAnswer || '',
+                rawStem: data.rawStem || '',
+                options: [],
+                prevLevel,
+                newLevel: gradeRes.newLevel,
+                wasLeech,
+                nowLeech,
+                leechTamed,
+                nowIncorrect,
+                nowCorrect,
+                isErroneous: Boolean(freshCard.isErroneous),
+                trueAnswer: freshCard.trueAnswer || '',
+                newlyLocked: Boolean(gradeRes.newlyLocked),
+                sessionFinishedNow: Boolean(gradeRes.sessionFinishedNow)
+            };
+            S.phase = 'RESULT_FEEDBACK';
+            S.selectedSlot = null;
+            S.confirmStage = 0;
+            S.voiceManualViewOverride = null;
+            S.voiceViewStage = 'choices';
+            updateCloseEyeDOM();
+
+            const isVoice = Boolean(S.voiceEnabled && !S.voicePaused);
+            const nextWord = (S.voicePack || 'stealth') === 'stealth' ? 'Alright' : 'Next';
+            const nextCue = S.cardsDoneCount <= 2 ? (isVoice ? ` Say ${nextWord} for next.` : ' Tap anywhere for next.') : '';
+
+            if (isPerfect) {
+                playCloseEyeTone('perfect');
+                safeHaptic([40, 30, 40, 30, 80]);
+                const finishOpenPerf = () => {
+                    if (S.autoAdvanceTimer) { clearTimeout(S.autoAdvanceTimer); S.autoAdvanceTimer = null; }
+                    if (!S.active || S.phase !== 'RESULT_FEEDBACK' || !S.lastResult || S.lastResult.cardId !== answeredCardId) return;
+                    advanceCloseEyeFromResultFeedback();
+                };
+                speakCloseEye([{ text: 'Perfect! Level 4!', target: 'answer', stage: 'choices' }], () => {
+                    if (!S.active || S.phase !== 'RESULT_FEEDBACK' || !S.lastResult || S.lastResult.cardId !== answeredCardId) return;
+                    if (S.autoAdvanceTimer) clearTimeout(S.autoAdvanceTimer);
+                    S.autoAdvanceTimer = setTimeout(finishOpenPerf, 250);
+                });
+                S.autoAdvanceTimer = setTimeout(finishOpenPerf, 2400);
+            } else if (isCorrect) {
+                playCloseEyeTone('correct');
+                safeHaptic([35, 35, 65]);
+                const msg = isIntake
+                    ? `Saved to Level 1.${nextCue}`
+                    : (gradeRes.newlyLocked ? `Correct! Locked in for February 2027!${nextCue}` : `Correct! Level ${gradeRes.newLevel}.${nextCue}`);
+                speakCloseEye([{ text: msg, target: 'answer', stage: 'choices' }]);
+            } else {
+                playCloseEyeTone('wrong');
+                safeHaptic([80, 45, 80]);
+                speakCloseEye([{ text: `Back to Level 1.${nextCue}`, target: 'answer', stage: 'choices' }]);
+            }
         }
 
         function speakCloseEyeChoicesOnly(prefix = 'Repeating choices.') {
@@ -9059,35 +9295,34 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             while (state.currentCardIndex < state.sessionData.queue.length) {
                 initCardSessionState();
                 let data = getCloseEyeCurrentCardSpokenData();
-                if (data && data.isMcq) {
+                if (data && data.rawStem) {
                     closeEyeState.phase = 'READING_CARD';
                     closeEyeState.selectedSlot = null;
                     closeEyeState.confirmStage = 0;
                     closeEyeState.lastResult = null;
 
-                    const hasAiKey = Boolean(state.ttsUseAiPolish && (state.geminiApiKey || '').trim());
-                    const needsAiPrep = hasAiKey && (forceRegenTts || !data.cacheValid || data.ttsSource !== 'ai');
+                    if (data.isMcq) {
+                        const hasAiKey = Boolean(state.ttsUseAiPolish && (state.geminiApiKey || '').trim());
+                        const needsAiPrep = hasAiKey && (forceRegenTts || !data.cacheValid || data.ttsSource !== 'ai');
 
-                    if (needsAiPrep) {
-                        closeEyeState.ttsSource = 'preparing';
-                        updateCloseEyeDOM();
-                        // Await validated AI-designed TTS script (capped at 4.5s so slow internet never freezes Close-Eye!)
-                        try {
-                            await Promise.race([
-                                prepareTtsScriptForCard(data.card.id, data.mode, forceRegenTts),
-                                new Promise(res => setTimeout(res, 4500))
-                            ]);
-                        } catch (e) {}
-                        if (!closeEyeState.active || myLoadRun !== closeEyeState.cardLoadRun) return;
-                        data = getCloseEyeCurrentCardSpokenData();
+                        if (needsAiPrep) {
+                            closeEyeState.ttsSource = 'preparing';
+                            updateCloseEyeDOM();
+                            // Await validated AI-designed TTS script (capped at 4.5s so slow internet never freezes Close-Eye!)
+                            try {
+                                await Promise.race([
+                                    prepareTtsScriptForCard(data.card.id, data.mode, forceRegenTts),
+                                    new Promise(res => setTimeout(res, 4500))
+                                ]);
+                            } catch (e) {}
+                            if (!closeEyeState.active || myLoadRun !== closeEyeState.cardLoadRun) return;
+                            data = getCloseEyeCurrentCardSpokenData();
+                        }
                     }
 
                     closeEyeState.ttsSource = data ? data.ttsSource : 'local';
                     updateCloseEyeDOM();
-                    const skipPrefix = skipped > 0
-                        ? (isIntake ? `Skipped non-choice card. New card. ${state.sessionData.queue.length} left.` : `Skipped non-choice card. Question ${state.currentCardIndex + 1}.`)
-                        : '';
-                    speakCloseEyeFullCard(skipPrefix);
+                    speakCloseEyeFullCard('');
                     // Silently pre-generate & double-check the next 2 cards in background so upcoming questions start in 0ms!
                     prefetchCloseEyeUpcomingScripts(state.currentCardIndex + 1);
                     return;
@@ -9097,7 +9332,6 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 } else {
                     state.currentCardIndex++;
                 }
-                skipped++;
             }
             // Reached end of queue
             closeEyeState.phase = 'SESSION_DONE';
@@ -9343,6 +9577,17 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 return;
             }
 
+            if (S.phase === 'OPEN_GRADING') {
+                const isIntakeSess = Boolean(state.sessionData && state.sessionData.type === 'intake');
+                const isLeft = (slot === 'A' || slot === 'B');
+                if (isIntakeSess) {
+                    gradeCloseEyeOpenCard(isLeft ? 'correct' : 'perfect');
+                } else {
+                    gradeCloseEyeOpenCard(isLeft ? 'wrong' : 'correct');
+                }
+                return;
+            }
+
             if (S.phase === 'READING_CARD') {
                 // Voice Mode Tap-to-Interrupt: 1 tap anywhere while TTS is reading cuts TTS and opens Mic immediately!
                 if (S.voiceEnabled && !S.voicePaused && S.isSpeaking) {
@@ -9355,7 +9600,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 }
 
                 const data = getCloseEyeCurrentCardSpokenData();
-                if (!data || !data.isMcq) return;
+                if (!data) return;
+                if (!data.isMcq) {
+                    revealCloseEyeOpenAnswer();
+                    return;
+                }
                 const opt = data.options.find(o => o.displayLetter === slot);
                 if (!opt) {
                     stopCloseEyeSpeech();
@@ -9404,10 +9653,18 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 safeHaptic([22, 28, 22]);
                 updateCloseEyeDOM();
                 speakCloseEyeQuestionOnly('Repeating question.');
+            } else if (S.phase === 'OPEN_GRADING') {
+                const d = getCloseEyeCurrentCardSpokenData();
+                if (d && !d.isMcq) {
+                    playCloseEyeTone('repeat');
+                    safeHaptic([22, 28, 22]);
+                    speakCloseEye([{ text: `Answer. ${d.answer || ''}.`, target: 'answer', stage: 'choices' }]);
+                }
             } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
                 playCloseEyeTone('repeat');
                 safeHaptic([22, 28, 22]);
-                speakCloseEye([`The correct answer is ${S.lastResult.correctLetter}. ${S.lastResult.correctText}.`]);
+                const ansPrefix = S.lastResult.correctLetter ? `${S.lastResult.correctLetter}. ` : '';
+                speakCloseEye([`The correct answer is ${ansPrefix}${S.lastResult.correctText}.`]);
             }
         }
 
@@ -9429,7 +9686,22 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 playCloseEyeTone('repeat');
                 safeHaptic([25, 30, 25, 30]);
                 updateCloseEyeDOM();
-                speakCloseEyeFullCard(fromPause ? 'Four fingers locked. Repeating question and choices.' : 'Repeating question and choices.');
+                const d = getCloseEyeCurrentCardSpokenData();
+                const repLabel = (d && !d.isMcq) ? 'Repeating question.' : (fromPause ? 'Four fingers locked. Repeating question and choices.' : 'Repeating question and choices.');
+                speakCloseEyeFullCard(repLabel);
+            } else if (S.phase === 'OPEN_GRADING') {
+                const d = getCloseEyeCurrentCardSpokenData();
+                if (d && !d.isMcq) {
+                    playCloseEyeTone('repeat');
+                    safeHaptic([25, 30, 25, 30]);
+                    S.voiceManualViewOverride = null;
+                    S.voiceViewStage = 'question';
+                    speakCloseEye([
+                        { text: 'Repeating question and answer.', target: 'question', stage: 'question', isStem: false },
+                        { text: d.stem, target: 'question', stage: 'question', isStem: true },
+                        { text: `Answer. ${d.answer || ''}.`, target: 'answer', stage: 'choices', isStem: false }
+                    ]);
+                }
             } else if (S.phase === 'RESULT_FEEDBACK') {
                 if (S.touchMode === '1finger' && S.lastResult) {
                     playCloseEyeTone('repeat');
@@ -9437,7 +9709,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     const extra = canCloseEyeUpgradeToPerfect()
                         ? ' Tap for Level 1, or hold for Perfect.'
                         : ' Tap anywhere for next question.';
-                    speakCloseEye([`The correct answer is ${S.lastResult.correctLetter}. ${S.lastResult.correctText}.${extra}`]);
+                    const ansPrefix = S.lastResult.correctLetter ? `${S.lastResult.correctLetter}. ` : '';
+                    speakCloseEye([`The correct answer is ${ansPrefix}${S.lastResult.correctText}.${extra}`]);
                 } else {
                     playCloseEyeTone('locked');
                     safeHaptic([25, 35]);
@@ -9785,7 +10058,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const totalQ = (state.sessionData && state.sessionData.queue) ? state.sessionData.queue.length : 0;
             const isIntake = Boolean(state.sessionData && state.sessionData.type === 'intake');
             const qNum = Math.min(totalQ, state.currentCardIndex + 1);
-            const data = (S.phase === 'READING_CARD') ? getCloseEyeCurrentCardSpokenData() : null;
+            const data = (S.phase === 'READING_CARD' || S.phase === 'OPEN_GRADING') ? getCloseEyeCurrentCardSpokenData() : null;
 
             const counterEl = document.getElementById('ce-counter');
             if (counterEl) {
@@ -9893,27 +10166,36 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             : `<span class="text-emerald-300 font-black">✅ 4 FINGERS LOCKED!</span> <span class="text-slate-200">Lift &amp; tap ANY 1 finger to start Question 1!</span>`);
                 } else if (S.phase === 'READING_CARD') {
                     const stemSnippet = data && data.rawStem ? escapeHTML(data.rawStem.slice(0, 120)) + (data.rawStem.length > 120 ? '…' : '') : '';
-                    const stageMsg = S.confirmStage === 2
-                        ? `<span class="text-amber-300 font-black">⚠️ FINAL ANSWER ${S.selectedSlot}? ${S.voiceEnabled ? 'Say "Yes" or tap to LOCK!' : `Tap ${S.selectedSlot} again to LOCK!`}</span>`
-                        : S.confirmStage === 1
-                            ? `<span class="text-cyan-300 font-black">🔊 Selected ${S.selectedSlot} — Tap ${S.selectedSlot} again to confirm, or another column to switch</span>`
-                            : `<span class="text-indigo-300 font-bold">${S.isSpeaking ? (S.voiceEnabled ? '🔊 Reading (Tap to cut & speak)…' : '🔊 Reading...') : '🎧 Ready'}</span> <span class="text-slate-300">${stemSnippet}</span>`;
+                    const isOpenQ = Boolean(data && !data.isMcq);
+                    const stageMsg = isOpenQ
+                        ? `<span class="text-teal-300 font-black">📖 Q&amp;A CARD</span> <span class="text-slate-300">${S.voiceEnabled ? 'Say "Alright" or "Reveal" (or tap) to hear Answer' : 'Tap anywhere to reveal &amp; hear Answer'}</span>`
+                        : S.confirmStage === 2
+                            ? `<span class="text-amber-300 font-black">⚠️ FINAL ANSWER ${S.selectedSlot}? ${S.voiceEnabled ? 'Say "Yes" or tap to LOCK!' : `Tap ${S.selectedSlot} again to LOCK!`}</span>`
+                            : S.confirmStage === 1
+                                ? `<span class="text-cyan-300 font-black">🔊 Selected ${S.selectedSlot} — Tap ${S.selectedSlot} again to confirm, or another column to switch</span>`
+                                : `<span class="text-indigo-300 font-bold">${S.isSpeaking ? (S.voiceEnabled ? '🔊 Reading (Tap to cut & speak)…' : '🔊 Reading...') : '🎧 Ready'}</span> <span class="text-slate-300">${stemSnippet}</span>`;
                     statusEl.innerHTML = voicePrefix + stageMsg;
+                } else if (S.phase === 'OPEN_GRADING') {
+                    statusEl.innerHTML = voicePrefix + (isIntake
+                        ? `<span class="text-amber-300 font-black">📖 Q&amp;A ANSWER REVEALED</span> <span class="text-slate-200">${S.voiceEnabled ? 'Say "Alright" (Lvl 1) or "Perfect" (Lvl 4)!' : 'Tap Left = Level 1 • Tap Right = ⭐ Perfect (Lvl 4)'}</span>`
+                        : `<span class="text-emerald-300 font-black">📖 Q&amp;A ANSWER REVEALED</span> <span class="text-slate-200">${S.voiceEnabled ? 'Say "Wrong" / "Monday" or "Correct" / "Thursday"' : 'Tap Left (A/B) = ❌ Wrong • Tap Right (C/D) = ✅ Correct'}</span>`);
                 } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
                     const r = S.lastResult;
                     const isStealth = (S.voicePack || 'stealth') === 'stealth';
                     const vNext = isStealth ? 'Alright' : 'Next';
                     const vRep = isStealth ? 'More question' : 'Repeat';
+                    const ansTag = r.correctLetter ? ` (${r.correctLetter})` : '';
+                    const trueAnsShort = r.correctLetter ? `${r.correctLetter}.` : escapeHTML((r.correctRawText || r.correctText || '').slice(0, 60));
                     if (r.isIntake && r.isCorrect) {
                         statusEl.innerHTML = voicePrefix + (r.upgradedToPerfect
-                            ? `<span class="text-amber-300 font-black">⭐ PERFECT (${r.correctLetter}) → Level 4 (+15d)!</span> <span class="text-slate-200">Advancing to next card…</span>`
-                            : `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level 1!</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" (Lvl 1) or "Perfect" (Lvl 4)!` : S.touchMode === '1finger' ? 'Tap anywhere = Level 1 &amp; Next • Hold 0.6s = ⭐ Perfect (Lvl 4)!' : 'Lift &amp; tap any finger for next question'}</span>`);
+                            ? `<span class="text-amber-300 font-black">⭐ PERFECT${ansTag} → Level 4 (+15d)!</span> <span class="text-slate-200">Advancing to next card…</span>`
+                            : `<span class="text-emerald-300 font-black">✅ ${r.isOpenCard ? 'SAVED' : 'CORRECT'}${ansTag} → Level 1!</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" (Lvl 1) or "Perfect" (Lvl 4)!` : S.touchMode === '1finger' ? 'Tap anywhere = Level 1 &amp; Next • Hold 0.6s = ⭐ Perfect (Lvl 4)!' : 'Lift &amp; tap any finger for next question'}</span>`);
                     } else if (r.isIntake && !r.isCorrect) {
-                        statusEl.innerHTML = voicePrefix + `<span class="text-rose-300 font-black">❌ WRONG → Saved to Level 1 (+1d) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" • "${vRep}" = Repeat answer` : S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`;
+                        statusEl.innerHTML = voicePrefix + `<span class="text-rose-300 font-black">❌ WRONG → Saved to Level 1 (+1d) — True Answer: ${trueAnsShort}</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" • "${vRep}" = Repeat answer` : S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`;
                     } else {
                         statusEl.innerHTML = voicePrefix + (r.isCorrect
-                            ? `<span class="text-emerald-300 font-black">✅ CORRECT (${r.correctLetter}) → Level ${r.newLevel}!</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" or tap for next question` : S.touchMode === '1finger' ? 'Tap anywhere for next question' : 'Lift &amp; tap any finger for next question'}</span>`
-                            : `<span class="text-rose-300 font-black">❌ WRONG (Back to Level 1) — True Answer: ${r.correctLetter}.</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" • "${vRep}" = Repeat answer` : S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`);
+                            ? `<span class="text-emerald-300 font-black">✅ CORRECT${ansTag} → Level ${r.newLevel}!</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" or tap for next question` : S.touchMode === '1finger' ? 'Tap anywhere for next question' : 'Lift &amp; tap any finger for next question'}</span>`
+                            : `<span class="text-rose-300 font-black">❌ WRONG (Back to Level 1) — True Answer: ${trueAnsShort}</span> <span class="text-slate-200">${S.voiceEnabled ? `Say "${vNext}" • "${vRep}" = Repeat answer` : S.touchMode === '1finger' ? 'Tap anywhere = Next • Swipe ← = Repeat answer' : 'Lift &amp; tap 1 finger = Next • 2 fingers = Repeat answer'}</span>`);
                     }
                 } else if (S.phase === 'SESSION_DONE') {
                     statusEl.innerHTML = isIntake
@@ -9949,7 +10231,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         badgeCls = S.phase === 'READY_TO_START' ? 'text-emerald-300' : 'text-blue-300';
                     }
                 } else if (S.phase === 'READING_CARD') {
-                    if (S.selectedSlot === slot && S.confirmStage === 2) {
+                    if (data && !data.isMcq) {
+                        borderStyle = 'border-teal-500/70 bg-slate-900';
+                        badgeText = '👁️ TAP TO REVEAL ANSWER';
+                        badgeCls = 'text-teal-300';
+                    } else if (S.selectedSlot === slot && S.confirmStage === 2) {
                         borderStyle = 'border-amber-400 bg-amber-950/60';
                         badgeText = 'FINAL ANSWER? TAP TO LOCK';
                         badgeCls = 'text-amber-300';
@@ -9962,8 +10248,35 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         badgeText = '● RESTING';
                         badgeCls = 'text-indigo-400';
                     }
+                } else if (S.phase === 'OPEN_GRADING') {
+                    const isLeftCol = (slot === 'A' || slot === 'B');
+                    if (isIntake) {
+                        borderStyle = isLeftCol ? 'border-blue-500 bg-blue-950/60' : 'border-amber-400 bg-amber-950/60';
+                        badgeText = isLeftCol ? '📘 LEVEL 1 (+1d)' : '⭐ PERFECT (LVL 4)';
+                        badgeCls = isLeftCol ? 'text-blue-300' : 'text-amber-300';
+                    } else {
+                        borderStyle = isLeftCol ? 'border-rose-500 bg-rose-950/60' : 'border-emerald-500 bg-emerald-950/60';
+                        badgeText = isLeftCol ? '❌ WRONG (LVL 1)' : '✅ CORRECT (+1 LVL)';
+                        badgeCls = isLeftCol ? 'text-rose-300' : 'text-emerald-300';
+                    }
                 } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult) {
-                    if (slot === S.lastResult.correctLetter) {
+                    if (S.lastResult.isOpenCard) {
+                        if (S.lastResult.upgradedToPerfect) {
+                            borderStyle = 'border-amber-400 bg-amber-950/70';
+                            badgeText = '⭐ PERFECT • LVL 4 (+15d)';
+                            badgeCls = 'text-amber-300';
+                        } else if (S.lastResult.isCorrect) {
+                            borderStyle = S.lastResult.isIntake ? 'border-blue-400 bg-blue-950/70' : 'border-emerald-400 bg-emerald-950/70';
+                            badgeText = S.lastResult.isIntake
+                                ? (S.touchMode === '1finger' ? '📘 LVL 1 • HOLD = PERFECT' : '📘 SAVED TO LVL 1 • NEXT')
+                                : `✅ CORRECT • LVL ${S.lastResult.newLevel} • NEXT`;
+                            badgeCls = S.lastResult.isIntake ? 'text-blue-300' : 'text-emerald-300';
+                        } else {
+                            borderStyle = 'border-rose-500 bg-rose-950/70';
+                            badgeText = '❌ BACK TO LVL 1 • TAP NEXT';
+                            badgeCls = 'text-rose-300';
+                        }
+                    } else if (slot === S.lastResult.correctLetter) {
                         if (S.lastResult.upgradedToPerfect) {
                             borderStyle = 'border-amber-400 bg-amber-950/70';
                             badgeText = '⭐ PERFECT • LVL 4 (+15d)';
@@ -9995,7 +10308,10 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 if (previewEl) {
                     if (S.phase === 'READING_CARD' && opt) {
                         previewEl.textContent = opt.rawText.slice(0, 72) + (opt.rawText.length > 72 ? '…' : '');
-                    } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult && slot === S.lastResult.correctLetter) {
+                    } else if (S.phase === 'OPEN_GRADING' && data && !data.isMcq) {
+                        const ansPrev = (data.rawAnswer || data.answer || '');
+                        previewEl.textContent = (slot === 'C' || slot === 'D') ? (ansPrev.slice(0, 72) + (ansPrev.length > 72 ? '…' : '')) : '';
+                    } else if (S.phase === 'RESULT_FEEDBACK' && S.lastResult && (slot === S.lastResult.correctLetter || (S.lastResult.isOpenCard && slot === 'C'))) {
                         previewEl.textContent = (S.lastResult.correctRawText || S.lastResult.correctText || '').slice(0, 72);
                     } else {
                         previewEl.textContent = '';
@@ -10003,19 +10319,25 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 }
             });
 
-            // --- VOICE FOCUS STAGE (Full-Screen Question -> Auto-Minimize to Full Choices + Live TTS Karaoke Highlight!) ---
+            // --- VOICE FOCUS STAGE (Full-Screen Question -> Auto-Minimize to Full Choices OR Q&A Answer + Live TTS Karaoke Highlight!) ---
             const padEl = document.getElementById('close-eye-pad');
             const voiceStageEl = document.getElementById('close-eye-voice-stage');
-            const voiceDisplayData = (S.phase === 'RESULT_FEEDBACK' && S.lastResult && Array.isArray(S.lastResult.options))
-                ? { isMcq: true, rawStem: S.lastResult.rawStem || '', options: S.lastResult.options }
+            const voiceDisplayData = (S.phase === 'RESULT_FEEDBACK' && S.lastResult)
+                ? {
+                    isMcq: !S.lastResult.isOpenCard && Array.isArray(S.lastResult.options) && S.lastResult.options.length >= 2,
+                    rawStem: S.lastResult.rawStem || '',
+                    rawAnswer: S.lastResult.correctRawText || S.lastResult.correctText || '',
+                    options: Array.isArray(S.lastResult.options) ? S.lastResult.options : []
+                }
                 : data;
-            const showVoiceFocusStage = Boolean(S.voiceEnabled && voiceDisplayData && voiceDisplayData.isMcq && (S.phase === 'READING_CARD' || S.phase === 'RESULT_FEEDBACK'));
+            const showVoiceFocusStage = Boolean(S.voiceEnabled && voiceDisplayData && voiceDisplayData.rawStem && (S.phase === 'READING_CARD' || S.phase === 'OPEN_GRADING' || S.phase === 'RESULT_FEEDBACK'));
             if (padEl) padEl.style.display = showVoiceFocusStage ? 'none' : 'grid';
             if (voiceStageEl) {
                 if (!showVoiceFocusStage) {
                     voiceStageEl.style.display = 'none';
                 } else {
                     voiceStageEl.style.display = 'flex';
+                    const isOpenCardView = !voiceDisplayData.isMcq;
                     const viewStage = S.voiceViewStage || 'question';
                     const speakingTarget = S.isSpeaking ? S.activeSpeakTarget : null;
                     const qTextRaw = voiceDisplayData.rawStem || '';
@@ -10078,9 +10400,19 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 </span>
                                 <div class="flex items-center gap-1.5">
                                     ${copyBtnHtml}
+                                    ${isOpenCardView ? (S.phase === 'READING_CARD' ? `
+                                    <button type="button" onclick="window.closeEyeRevealOpenAnswer(event)" class="px-3 py-1.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-xs flex items-center gap-1.5 transition-all active:scale-95">
+                                        <i class="ph-bold ph-eye text-sm"></i> Reveal Answer
+                                    </button>
+                                    ` : `
+                                    <button type="button" onclick="window.setCloseEyeVoiceViewStage('choices', event)" class="px-3 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 text-indigo-200 border border-indigo-500/70 font-extrabold text-xs flex items-center gap-1.5 transition-all active:scale-95">
+                                        <i class="ph-bold ph-eye text-sm"></i> Show Answer
+                                    </button>
+                                    `) : `
                                     <button type="button" onclick="window.setCloseEyeVoiceViewStage('choices', event)" class="px-3 py-1.5 rounded-xl bg-indigo-950/90 hover:bg-indigo-900 text-indigo-200 border border-indigo-500/70 font-extrabold text-xs flex items-center gap-1.5 transition-all active:scale-95">
                                         <i class="ph-bold ph-eye-slash text-sm"></i> Hide Q / Show Choices
                                     </button>
+                                    `}
                                 </div>
                             </div>
                             <div class="flex-1 flex flex-col justify-center rounded-2xl border-2 p-5 md:p-7 overflow-y-auto custom-scrollbar transition-all duration-300 ${isSpeakingQ ? 'border-cyan-400 bg-cyan-950/35 ring-2 ring-cyan-400/40 shadow-lg' : 'border-slate-700 bg-slate-900/90'}">
@@ -10089,18 +10421,93 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 </div>
                             </div>
                             <div class="flex items-center justify-between gap-2 text-[11px] font-bold text-slate-400 shrink-0 flex-wrap">
-                                ${S.phase === 'RESULT_FEEDBACK' ? buildPostAnswerStatusPills() : `<span>${isSpeakingQ ? '🔊 Word-synced TTS • Choices appear right after question…' : `🎙️ Say "${isStealthPack ? 'More choices' : 'Repeat choices'}" or tap Hide Q to view choices`}</span>`}
+                                ${S.phase === 'RESULT_FEEDBACK' ? buildPostAnswerStatusPills() : `<span>${isOpenCardView ? `📖 Q&amp;A Card • Say "${isStealthPack ? 'Alright' : 'Reveal'}" or tap Reveal Answer` : (isSpeakingQ ? '🔊 Word-synced TTS • Choices appear right after question…' : `🎙️ Say "${isStealthPack ? 'More choices' : 'Repeat choices'}" or tap Hide Q to view choices`)}</span>`}
                                 <div class="flex items-center gap-1.5">
                                     ${isIntake && S.phase === 'READING_CARD' ? `
                                     <button type="button" onclick="window.closeEyeInstantIntakeGrade('level1', event)" class="px-2.5 py-1 rounded-lg bg-blue-950/90 hover:bg-blue-900 text-blue-200 border border-blue-500/70 font-extrabold text-[11px] active:scale-95">📘 Level 1 (+1d)</button>
                                     <button type="button" onclick="window.closeEyeInstantIntakeGrade('perfect', event)" class="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-[11px] active:scale-95">⭐ Perfect (Lvl 4)</button>
-                                    ` : `<span class="text-cyan-300">${isSpeakingQ ? 'Tap screen = Cut & Speak' : ''}</span>`}
+                                    ` : (isOpenCardView && S.phase === 'READING_CARD' ? `
+                                    <button type="button" onclick="window.closeEyeRevealOpenAnswer(event)" class="px-3 py-1.5 rounded-xl bg-teal-500 hover:bg-teal-400 text-slate-950 font-black text-xs active:scale-95">👁️ Reveal Answer</button>
+                                    ` : `<span class="text-cyan-300">${isSpeakingQ ? 'Tap screen = Cut & Speak' : ''}</span>`)}
                                 </div>
                             </div>
                         `;
                         if (isSpeakingQ && S.activeQuestionWordIdx >= 0) {
                             applyCloseEyeQuestionWordHighlight(S.activeQuestionWordIdx);
                         }
+                    } else if (isOpenCardView) {
+                        const isSpeakingAns = speakingTarget === 'answer';
+                        const isSpeakingQBg = speakingTarget === 'question';
+                        const ansDisplay = voiceDisplayData.rawAnswer || '—';
+                        const openGradingButtonsHtml = S.phase === 'OPEN_GRADING' ? (isIntake ? `
+                            <div class="grid grid-cols-2 gap-2.5 shrink-0">
+                                <button type="button" onclick="window.closeEyeGradeOpenCard('correct', event)" class="py-3.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-black text-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 shadow-md">
+                                    <span>📘 Level 1 (+1d)</span>
+                                    <span class="text-[10px] font-bold text-blue-100 opacity-90">Say "${isStealthPack ? 'Alright / Monday' : 'Next / Level 1'}"</span>
+                                </button>
+                                <button type="button" onclick="window.closeEyeGradeOpenCard('perfect', event)" class="py-3.5 px-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 shadow-md">
+                                    <span>⭐ Perfect (Lvl 4 • +15d)</span>
+                                    <span class="text-[10px] font-bold text-slate-900 opacity-80">Say "${isStealthPack ? 'Perfect / Thursday' : 'Perfect'}"</span>
+                                </button>
+                            </div>
+                        ` : `
+                            <div class="grid grid-cols-2 gap-2.5 shrink-0">
+                                <button type="button" onclick="window.closeEyeGradeOpenCard('wrong', event)" class="py-3.5 px-4 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-black text-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 shadow-md">
+                                    <span>❌ Wrong (Back Lvl 1)</span>
+                                    <span class="text-[10px] font-bold text-rose-100 opacity-90">Say "${isStealthPack ? 'Wrong / Monday' : 'Wrong / No'}"</span>
+                                </button>
+                                <button type="button" onclick="window.closeEyeGradeOpenCard('correct', event)" class="py-3.5 px-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm flex flex-col items-center justify-center gap-0.5 active:scale-95 shadow-md">
+                                    <span>✅ Correct (+1 Level)</span>
+                                    <span class="text-[10px] font-bold text-slate-900 opacity-80">Say "${isStealthPack ? 'Correct / Thursday' : 'Correct / Yes'}"</span>
+                                </button>
+                            </div>
+                        `) : '';
+
+                        const openFeedbackBarHtml = (S.phase === 'RESULT_FEEDBACK' && S.lastResult) ? `
+                            <div class="p-2.5 rounded-2xl bg-slate-900/95 border border-slate-700 flex items-center justify-between gap-2.5 shrink-0 flex-wrap">
+                                <div class="space-y-1">
+                                    <div class="text-xs font-extrabold ${S.lastResult.isCorrect ? 'text-emerald-300' : 'text-rose-300'}">
+                                        ${S.lastResult.isCorrect ? `✅ Graded! Say "${vNextWord}"` : `❌ Saved to Lvl 1 • Say "${vNextWord}"`}
+                                    </div>
+                                    ${buildPostAnswerStatusPills()}
+                                </div>
+                                <div class="flex items-center gap-2 flex-wrap">
+                                    ${S.lastResult.isIntake && !S.lastResult.upgradedToPerfect ? `
+                                    <button type="button" onclick="window.closeEyeAdvanceNext(event)" class="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs active:scale-95">📘 Level 1 &amp; Next</button>
+                                    <button type="button" onclick="window.closeEyeUpgradeToPerfect(event)" class="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs active:scale-95">⭐ Perfect (Lvl 4)</button>
+                                    ` : `
+                                    <button type="button" onclick="window.closeEyeAdvanceNext(event)" class="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs active:scale-95">▶ ${vNextWord} / Next</button>
+                                    `}
+                                </div>
+                            </div>
+                        ` : '';
+
+                        voiceStageEl.innerHTML = `
+                            <!-- Minimized Question Header (1-Tap Back to Full Question + Copy Q+A!) -->
+                            <div onclick="window.setCloseEyeVoiceViewStage('question', event)" class="px-3 py-2 rounded-xl border ${isSpeakingQBg ? 'border-cyan-400 bg-cyan-950/40' : 'border-slate-700 bg-slate-900'} flex items-center justify-between gap-2 cursor-pointer hover:border-indigo-400 transition-colors shrink-0">
+                                <div class="min-w-0 flex-1">
+                                    <span class="text-[9px] font-black uppercase tracking-wider text-slate-400 block">Minimized Q&amp;A Question</span>
+                                    <p class="text-xs font-bold text-slate-200 truncate">${escapeHTML(qSnippet)}</p>
+                                </div>
+                                <div class="flex items-center gap-1.5 shrink-0">
+                                    ${copyBtnHtml}
+                                    <button type="button" onclick="window.setCloseEyeVoiceViewStage('question', event)" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-500/50 font-extrabold text-[11px] flex items-center gap-1 transition-all active:scale-95">
+                                        <i class="ph-bold ph-arrows-out-simple text-xs"></i> Back Question
+                                    </button>
+                                </div>
+                            </div>
+                            <!-- Full Revealed Answer Card -->
+                            <div class="flex-1 flex flex-col justify-center rounded-2xl border-2 p-5 md:p-7 overflow-y-auto custom-scrollbar transition-all duration-300 ${isSpeakingAns ? 'border-cyan-400 bg-cyan-950/35 ring-2 ring-cyan-400/50 shadow-lg' : 'border-emerald-500/70 bg-emerald-950/30'}">
+                                <span class="text-[10px] font-black uppercase tracking-widest mb-2 block ${isSpeakingAns ? 'text-cyan-300 animate-pulse' : 'text-emerald-300'}">
+                                    ${isSpeakingAns ? '🔊 Reading Answer…' : '✅ Answer'}
+                                </span>
+                                <div class="text-lg sm:text-2xl md:text-3xl font-black text-slate-100 leading-relaxed whitespace-pre-wrap break-words board-exam-font">
+                                    ${escapeHTML(ansDisplay)}
+                                </div>
+                            </div>
+                            ${openGradingButtonsHtml}
+                            ${openFeedbackBarHtml}
+                        `;
                     } else {
                         const isSpeakingQBg = speakingTarget === 'question';
                         const choicesCardsHtml = CLOSE_EYE_SLOTS.map(slot => {
@@ -10272,13 +10679,18 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             if (e) e.stopPropagation();
             if (!closeEyeState.active) return;
             if (closeEyeState.phase === 'READING_CARD') {
+                const curData = getCloseEyeCurrentCardSpokenData();
+                if (curData && !curData.isMcq) {
+                    handleCloseEyeTwoFingerTap();
+                    return;
+                }
                 closeEyeState.selectedSlot = null;
                 closeEyeState.confirmStage = 0;
                 playCloseEyeTone('repeat');
                 safeHaptic([20, 25, 20]);
                 updateCloseEyeDOM();
                 speakCloseEyeChoicesOnly('Repeating choices.');
-            } else if (closeEyeState.phase === 'RESULT_FEEDBACK') {
+            } else if (closeEyeState.phase === 'OPEN_GRADING' || closeEyeState.phase === 'RESULT_FEEDBACK') {
                 handleCloseEyeTwoFingerTap();
             }
         };
@@ -10459,6 +10871,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         loadAndSpeakCurrentCloseEyeCard();
                     } else if (closeEyeState.phase === 'READY_TO_START' || closeEyeState.phase === 'RESULT_FEEDBACK' || closeEyeState.phase === 'SESSION_DONE') {
                         handleCloseEyeSlotTap('A');
+                    } else if (closeEyeState.phase === 'READING_CARD') {
+                        const d = getCloseEyeCurrentCardSpokenData();
+                        if (d && !d.isMcq) revealCloseEyeOpenAnswer();
                     }
                 }
             };
