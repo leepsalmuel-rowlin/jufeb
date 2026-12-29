@@ -459,7 +459,7 @@
             ttsCloudApiKey: '', // Optional Google Cloud TTS API key or Azure Speech Key
             ttsAzureRegion: 'southeastasia', // Azure Speech region (default Southeast Asia / PH-closest)
             showEtaPredictor: true, // One-tap toggleable finish-time clock predictor during session
-            timerEnabled: true,
+            timerEnabled: false,
             timeLeft: 10,
             timePerCard: 10, 
             lookAheadDays: 2,
@@ -474,6 +474,9 @@
             analyticsSelectedSlot: null, // Selected cell key for tap inspection on phone
             analyticsNewTriedBasis: '14d', // '7d' | '14d' | 'all' | 'active' (Rate basis for Feb 2027 total cards projection)
             showBulk: false,
+            bulkImportMode: 'sync', // 'sync' (Smart Sync Update + Keep Progress) | 'append' (Add New Only)
+            bulkSyncPreview: null,
+            lastBulkSyncUndo: null,
             editingFolderId: null,
             addingSubfolderTo: null,
             movingFolderId: null,
@@ -9045,17 +9048,18 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const mode = useTaglish ? 'taglish' : 'orig';
             const cachedScript = useTaglish ? card.ttsScriptTaglish : card.ttsScriptOrig;
             const { stem: origStem, parsedChoices } = parseQuestionAndChoices(card.question);
-            const sourceStem = useTaglish ? card.taglishSimplified.stem : (origStem || card.question || '');
+            const sourceStem = String(useTaglish ? card.taglishSimplified.stem : (origStem || card.question || '')).trim();
 
             if (!shuffledOpts || shuffledOpts.length < 2) {
-                const rawAns = card.answer || '';
-                const effectiveAns = (card.isErroneous && card.trueAnswer) ? card.trueAnswer : rawAns;
+                const rawAns = String(card.answer || '').trim();
+                const effectiveAns = (card.isErroneous && card.trueAnswer) ? String(card.trueAnswer).trim() : rawAns;
+                const safeStem = sourceStem || rawAns || 'Empty card';
                 return {
                     card,
                     mode,
                     isMcq: false,
-                    stem: localCleanForTTS(sourceStem),
-                    rawStem: sourceStem,
+                    stem: localCleanForTTS(safeStem),
+                    rawStem: safeStem,
                     answer: localCleanForTTS(effectiveAns),
                     rawAnswer: rawAns,
                     options: [],
@@ -9290,12 +9294,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             if (!state.sessionData || !state.sessionData.queue) return;
             const myLoadRun = ++closeEyeState.cardLoadRun;
             const isIntake = state.sessionData.type === 'intake';
-            // Auto-skip rare non-MCQ cards cleanly so blind review/intake never gets stuck
-            let skipped = 0;
+            // Supports BOTH Multiple-Choice (A–D) AND Non-Choice (2-column Q&A) cards!
             while (state.currentCardIndex < state.sessionData.queue.length) {
                 initCardSessionState();
                 let data = getCloseEyeCurrentCardSpokenData();
-                if (data && data.rawStem) {
+                if (data && (data.rawStem || data.rawAnswer)) {
                     closeEyeState.phase = 'READING_CARD';
                     closeEyeState.selectedSlot = null;
                     closeEyeState.confirmStage = 0;
@@ -10802,6 +10805,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 <div class="flex items-center justify-between gap-2 px-3 py-2 bg-slate-900 border-b border-slate-800 shrink-0 text-xs">
                     <div class="flex items-center gap-2 min-w-0">
                         <span class="font-black text-indigo-400 flex items-center gap-1.5 shrink-0"><i class="ph-fill ph-eye-closed text-base"></i> Close-Eye</span>
+                        <span class="px-1.5 py-0.5 rounded bg-teal-950/80 text-teal-300 border border-teal-600/60 font-black text-[9px] shrink-0">MCQ+Q&amp;A</span>
                         <span id="ce-counter" class="font-mono font-bold text-slate-300 truncate"></span>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
@@ -11821,6 +11825,54 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             downloadExcelCSV(errTerms, `ME_Erroneous_Questions_Export.csv`);
         };
 
+        window.exportSyncTSV = () => {
+            const folderTerms = state.terms.filter(t => t.folderId === state.activeFolderId);
+            if (folderTerms.length === 0) {
+                showToast("No cards in this folder to export.", "error");
+                return;
+            }
+            const hasMcqOrExp = folderTerms.some(t => {
+                const { hasChoices } = parseQuestionAndChoices(t.question);
+                return hasChoices || Boolean((t.explanation || '').trim());
+            });
+            const cleanCell = (v) => String(v || '').replace(/\t/g, ' ').replace(/\r?\n/g, ' ').trim();
+            const lines = [];
+            if (hasMcqOrExp) {
+                lines.push(['Card ID', 'Question', 'Choices', 'Answer', 'Explanation'].join('\t'));
+                folderTerms.forEach(t => {
+                    const { stem, choicesRaw } = parseQuestionAndChoices(t.question);
+                    lines.push([
+                        cleanCell(t.id),
+                        cleanCell(stem),
+                        cleanCell(choicesRaw),
+                        cleanCell(t.answer),
+                        cleanCell(t.explanation)
+                    ].join('\t'));
+                });
+            } else {
+                lines.push(['Card ID', 'Question', 'Answer'].join('\t'));
+                folderTerms.forEach(t => {
+                    lines.push([
+                        cleanCell(t.id),
+                        cleanCell(t.question),
+                        cleanCell(t.answer)
+                    ].join('\t'));
+                });
+            }
+            const folderName = state.folders.find(f => f.id === state.activeFolderId)?.name || 'Deck';
+            const cleanFolderName = folderName.replace(/[^a-z0-9]/gi, '_');
+            const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/tab-separated-values;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = `${cleanFolderName}_Sync.tsv`;
+            document.body.appendChild(anchor);
+            anchor.click();
+            document.body.removeChild(anchor);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            showToast(`📤 Exported ${folderTerms.length} cards with Card IDs! Edit in Google Sheets & re-import to update safely.`);
+        };
+
         window.exportFilteredCSV = () => {
             const levelSelect = document.getElementById('export-level-select');
             if (!levelSelect) return;
@@ -12182,59 +12234,423 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             renderApp();
         };
 
-        window.processImportData = (rawText) => {
-            const lines = rawText.split('\n');
-            let newCards = [];
-            
-            for (let line of lines) {
-                line = line.trim();
+        function normalizeBulkMatchKey(text) {
+            return String(text || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        }
+
+        function tokenizeBulkMatchText(text) {
+            const norm = normalizeBulkMatchKey(text).replace(/[^a-z0-9α-ωΔπρστγ\s]/gi, ' ');
+            const words = norm.split(/\s+/).filter(w => w.length >= 2);
+            return new Set(words);
+        }
+
+        function computeBulkTextSimilarity(a, b) {
+            const na = normalizeBulkMatchKey(a);
+            const nb = normalizeBulkMatchKey(b);
+            if (!na || !nb) return 0;
+            if (na === nb) return 1;
+            const tokA = tokenizeBulkMatchText(na);
+            const tokB = tokenizeBulkMatchText(nb);
+            let tokenDice = 0;
+            if (tokA.size > 0 && tokB.size > 0) {
+                let inter = 0;
+                tokA.forEach(t => { if (tokB.has(t)) inter++; });
+                tokenDice = (2 * inter) / (tokA.size + tokB.size);
+            }
+            // Character bigram Dice catches LaTeX/symbol tweaks even when few words exist
+            const bigrams = (s) => {
+                const compact = s.replace(/\s+/g, '');
+                const m = new Map();
+                for (let i = 0; i < compact.length - 1; i++) {
+                    const bg = compact.slice(i, i + 2);
+                    m.set(bg, (m.get(bg) || 0) + 1);
+                }
+                return { map: m, total: Math.max(0, compact.length - 1) };
+            };
+            const bgA = bigrams(na);
+            const bgB = bigrams(nb);
+            let bgDice = 0;
+            if (bgA.total > 0 && bgB.total > 0) {
+                let interBg = 0;
+                bgA.map.forEach((cnt, bg) => {
+                    if (bgB.map.has(bg)) interBg += Math.min(cnt, bgB.map.get(bg));
+                });
+                bgDice = (2 * interBg) / (bgA.total + bgB.total);
+            }
+            return Math.max(tokenDice * 0.6 + bgDice * 0.4, bgDice * 0.85);
+        }
+
+        function cleanBulkCellValue(raw) {
+            let v = String(raw ?? '').trim();
+            if (v.length >= 2 && v.startsWith('"') && v.endsWith('"')) {
+                v = v.slice(1, -1).replace(/""/g, '"').trim();
+            }
+            return v;
+        }
+
+        function parseBulkImportRows(rawText) {
+            const cleanText = String(rawText || '').replace(/^\uFEFF/, '');
+            const lines = cleanText.split(/\r?\n/);
+            const idLookup = new Set(state.terms.map(t => String(t.id)));
+            let headerHasIdCol = false;
+            const rows = [];
+
+            for (let rawLine of lines) {
+                const line = rawLine.trim();
                 if (!line) continue;
-                
+
                 let parts = [];
                 if (line.includes('\t')) {
-                    parts = line.split('\t'); 
+                    parts = line.split('\t').map(cleanBulkCellValue);
                 } else if (line.includes('|')) {
-                    parts = line.split('|'); 
+                    parts = line.split('|').map(cleanBulkCellValue);
                 } else {
-                    parts = line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map(p => p.replace(/^"|"$/g, '').trim());
+                    parts = line.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map(cleanBulkCellValue);
                 }
 
-                // Skip header row if importing an exported CSV
-                if (parts.length >= 2 && /^question$/i.test(parts[0].trim()) && /^(choices|answer)$/i.test(parts[1].trim())) {
+                // Detect & skip header rows (including Exported Sync TSV headers!)
+                if (parts.length >= 3 && /^(card\s*id|id)$/i.test(parts[0]) && /^question$/i.test(parts[1])) {
+                    headerHasIdCol = true;
                     continue;
                 }
-                
-                if (parts.length >= 3) {
-                    const cardObj = {
-                        id: generateId(), folderId: state.activeFolderId,
-                        question: parts[1].trim() ? `${parts[0].trim()}\n\n[Choices]:\n${parts[1].trim()}` : parts[0].trim(),
-                        answer: parts[2].trim(),
-                        level: 0, nextReviewDate: 0, isNew: true, lastReviewedDate: 0, correct: 0, incorrect: 0
-                    };
-                    if (parts[3] && parts[3].trim()) {
-                        cardObj.explanation = parts[3].trim();
+                if (parts.length >= 2 && /^question$/i.test(parts[0]) && /^(choices|answer|correct\s*answer)$/i.test(parts[1])) {
+                    continue;
+                }
+
+                const rowHasId = (headerHasIdCol && parts.length >= 3) || (parts.length >= 3 && idLookup.has(parts[0]));
+                let cardId = '';
+                let cols = parts;
+                if (rowHasId) {
+                    cardId = parts[0];
+                    cols = parts.slice(1);
+                }
+
+                if (cols.length >= 3) {
+                    const qText = cols[1] ? `${cols[0]}\n\n[Choices]:\n${cols[1]}` : cols[0];
+                    const aText = cols[2] || '';
+                    const expText = cols[3] || '';
+                    if (qText || aText) {
+                        rows.push({ cardId, question: qText, answer: aText, explanation: expText });
                     }
-                    newCards.push(cardObj);
-                } else if (parts.length === 2) {
-                    newCards.push({
-                        id: generateId(), folderId: state.activeFolderId,
-                        question: parts[0].trim(), answer: parts[1].trim(),
-                        level: 0, nextReviewDate: 0, isNew: true, lastReviewedDate: 0, correct: 0, incorrect: 0
-                    });
+                } else if (cols.length === 2) {
+                    if (cols[0] || cols[1]) {
+                        rows.push({ cardId, question: cols[0], answer: cols[1], explanation: '' });
+                    }
                 }
             }
+            return rows;
+        }
+
+        function buildBulkSyncPlan(rows, folderId) {
+            const folderTerms = state.terms.filter(t => t.folderId === folderId);
+            const allTermsById = new Map(state.terms.map(t => [String(t.id), t]));
+            const matchedTermIds = new Set();
+            const rowMatches = new Array(rows.length).fill(null); // { term, matchType, similarity }
+
+            // Build lookup maps within the active folder
+            const byNormQ = new Map();
+            const byNormA = new Map();
+            folderTerms.forEach(t => {
+                const nq = normalizeBulkMatchKey(t.question);
+                const na = normalizeBulkMatchKey(t.answer);
+                if (nq) {
+                    if (!byNormQ.has(nq)) byNormQ.set(nq, []);
+                    byNormQ.get(nq).push(t);
+                }
+                if (na) {
+                    if (!byNormA.has(na)) byNormA.set(na, []);
+                    byNormA.get(na).push(t);
+                }
+            });
+
+            // Tier 1: Exact Card ID match (works even if BOTH Question & Answer were rewritten!)
+            rows.forEach((r, idx) => {
+                if (!r.cardId) return;
+                const hit = allTermsById.get(String(r.cardId));
+                if (hit && !matchedTermIds.has(hit.id)) {
+                    matchedTermIds.add(hit.id);
+                    rowMatches[idx] = { term: hit, matchType: 'id', similarity: 1 };
+                }
+            });
+
+            // Tier 2: Exact normalized Question match (same folder) -> preserves progress when Answer/Formula updated!
+            rows.forEach((r, idx) => {
+                if (rowMatches[idx]) return;
+                const nq = normalizeBulkMatchKey(r.question);
+                if (!nq || !byNormQ.has(nq)) return;
+                const avail = byNormQ.get(nq).filter(t => !matchedTermIds.has(t.id));
+                if (avail.length > 0) {
+                    // Prefer highest progress card if folder somehow had dupes
+                    avail.sort((a, b) => (b.level || 0) - (a.level || 0));
+                    matchedTermIds.add(avail[0].id);
+                    rowMatches[idx] = { term: avail[0], matchType: 'question', similarity: 1 };
+                }
+            });
+
+            // Tier 3: Unambiguous exact normalized Answer match (same folder) -> preserves progress when Question reworded!
+            rows.forEach((r, idx) => {
+                if (rowMatches[idx]) return;
+                const na = normalizeBulkMatchKey(r.answer);
+                if (!na || na.length < 4 || !byNormA.has(na)) return;
+                const avail = byNormA.get(na).filter(t => !matchedTermIds.has(t.id));
+                if (avail.length === 1) {
+                    matchedTermIds.add(avail[0].id);
+                    rowMatches[idx] = { term: avail[0], matchType: 'answer', similarity: 1 };
+                }
+            });
+
+            // Tier 4: Best-first Fuzzy Match (same folder, >= 68% similarity) -> catches tweaks to BOTH Question & Answer!
+            const fuzzyCandidates = [];
+            const remainingTerms = folderTerms.filter(t => !matchedTermIds.has(t.id));
+            if (remainingTerms.length > 0) {
+                rows.forEach((r, idx) => {
+                    if (rowMatches[idx]) return;
+                    remainingTerms.forEach(t => {
+                        const qSim = computeBulkTextSimilarity(r.question, t.question);
+                        const aSim = computeBulkTextSimilarity(r.answer, t.answer);
+                        const combined = Math.max(qSim, aSim, (qSim * 0.55 + aSim * 0.45));
+                        if (combined >= 0.68) {
+                            fuzzyCandidates.push({ idx, term: t, score: combined });
+                        }
+                    });
+                });
+                fuzzyCandidates.sort((a, b) => b.score - a.score);
+                fuzzyCandidates.forEach(c => {
+                    if (rowMatches[c.idx] || matchedTermIds.has(c.term.id)) return;
+                    matchedTermIds.add(c.term.id);
+                    rowMatches[c.idx] = { term: c.term, matchType: 'fuzzy', similarity: c.score };
+                });
+            }
+
+            const updates = [];
+            const additions = [];
+            let unchangedCount = 0;
+
+            rows.forEach((r, idx) => {
+                const m = rowMatches[idx];
+                if (!m) {
+                    additions.push({
+                        rowIdx: idx,
+                        question: r.question,
+                        answer: r.answer,
+                        explanation: r.explanation,
+                        selected: true
+                    });
+                    return;
+                }
+                const t = m.term;
+                const qChanged = r.question.trim() !== String(t.question || '').trim();
+                const aChanged = r.answer.trim() !== String(t.answer || '').trim();
+                const expChanged = Boolean(r.explanation && r.explanation.trim() !== String(t.explanation || '').trim());
+
+                if (!qChanged && !aChanged && !expChanged) {
+                    unchangedCount++;
+                    return;
+                }
+
+                updates.push({
+                    uid: `upd_${idx}_${t.id}`,
+                    termId: t.id,
+                    matchType: m.matchType,
+                    similarity: Math.round((m.similarity || 1) * 100),
+                    oldQuestion: String(t.question || ''),
+                    newQuestion: r.question,
+                    oldAnswer: String(t.answer || ''),
+                    newAnswer: r.answer,
+                    oldExplanation: String(t.explanation || ''),
+                    newExplanation: r.explanation,
+                    qChanged,
+                    aChanged,
+                    expChanged,
+                    level: t.isNew ? 0 : (Number(t.level) || 1),
+                    isNew: Boolean(t.isNew),
+                    correct: Number(t.correct) || 0,
+                    incorrect: Number(t.incorrect) || 0,
+                    action: 'update' // 'update' | 'add_new' | 'skip'
+                });
+            });
+
+            return {
+                folderId,
+                folderName: state.folders.find(f => f.id === folderId)?.name || 'Current Deck',
+                totalRows: rows.length,
+                updates,
+                additions,
+                unchangedCount
+            };
+        }
+
+        window.setBulkImportMode = (mode) => {
+            state.bulkImportMode = mode === 'append' ? 'append' : 'sync';
+            renderApp();
+        };
+
+        window.setBulkSyncItemAction = (uid, action) => {
+            if (!state.bulkSyncPreview) return;
+            const item = state.bulkSyncPreview.updates.find(u => u.uid === uid);
+            if (item && ['update', 'add_new', 'skip'].includes(action)) {
+                item.action = action;
+                renderApp();
+            }
+        };
+
+        window.closeBulkSyncPreview = () => {
+            state.bulkSyncPreview = null;
+            renderApp();
+        };
+
+        window.applyBulkSyncPreview = () => {
+            const plan = state.bulkSyncPreview;
+            if (!plan) return;
+
+            const prevSnapshots = [];
+            const addedIds = [];
+            const updateMap = new Map();
+
+            plan.updates.forEach(u => {
+                if (u.action === 'update') {
+                    updateMap.set(u.termId, u);
+                } else if (u.action === 'add_new') {
+                    const newObj = {
+                        id: generateId(),
+                        folderId: plan.folderId,
+                        question: u.newQuestion,
+                        answer: u.newAnswer,
+                        level: 0, nextReviewDate: 0, isNew: true, lastReviewedDate: 0, correct: 0, incorrect: 0
+                    };
+                    if (u.newExplanation) newObj.explanation = u.newExplanation;
+                    addedIds.push(newObj.id);
+                    state.terms = [...state.terms, newObj];
+                }
+            });
+
+            let updatedCount = 0;
+            if (updateMap.size > 0) {
+                state.terms = state.terms.map(t => {
+                    const u = updateMap.get(t.id);
+                    if (!u) return t;
+                    prevSnapshots.push({ ...t });
+                    updatedCount++;
+                    const nextCard = {
+                        ...t,
+                        question: u.newQuestion,
+                        answer: u.newAnswer
+                    };
+                    if (u.expChanged && u.newExplanation) {
+                        nextCard.explanation = u.newExplanation;
+                    }
+                    // Clear stale TTS/stem caches only for fields that actually changed so Close-Eye reads fresh text!
+                    if (u.qChanged || u.aChanged) {
+                        delete nextCard.ttsScriptOrig;
+                        delete nextCard.ttsScriptTaglish;
+                    }
+                    if (u.qChanged) {
+                        delete nextCard.stemChunks;
+                        delete nextCard.taglishSimplified;
+                    }
+                    return nextCard;
+                });
+            }
+
+            const newCards = plan.additions.map(a => {
+                const obj = {
+                    id: generateId(),
+                    folderId: plan.folderId,
+                    question: a.question,
+                    answer: a.answer,
+                    level: 0, nextReviewDate: 0, isNew: true, lastReviewedDate: 0, correct: 0, incorrect: 0
+                };
+                if (a.explanation) obj.explanation = a.explanation;
+                addedIds.push(obj.id);
+                return obj;
+            });
 
             if (newCards.length > 0) {
                 state.terms = [...state.terms, ...newCards];
                 const telImp = ensureDailyTelemetry();
                 telImp.addedToday = (telImp.addedToday || 0) + newCards.length;
-                saveData();
-                state.showBulk = false;
-                renderApp();
-                showToast(`Success! Imported ${newCards.length} cards instantly.`);
-            } else {
-                showToast("No valid rows found. Check format.", "error");
             }
+
+            if (updatedCount > 0 || addedIds.length > 0) {
+                state.lastBulkSyncUndo = {
+                    folderId: plan.folderId,
+                    updatedCount,
+                    addedCount: addedIds.length,
+                    prevSnapshots,
+                    addedIds
+                };
+                saveData();
+                if (window.saveToCloud) window.saveToCloud(true);
+            }
+
+            state.bulkSyncPreview = null;
+            state.showBulk = false;
+            renderApp();
+
+            const msgParts = [];
+            if (updatedCount > 0) msgParts.push(`Updated ${updatedCount} card${updatedCount === 1 ? '' : 's'} (progress preserved!)`);
+            if (addedIds.length > 0) msgParts.push(`Added ${addedIds.length} new`);
+            if (plan.unchangedCount > 0) msgParts.push(`${plan.unchangedCount} unchanged`);
+            showToast(msgParts.length > 0 ? `✅ Smart Sync: ${msgParts.join(' • ')}` : 'All rows were already up to date!');
+        };
+
+        window.undoLastBulkSync = () => {
+            const undo = state.lastBulkSyncUndo;
+            if (!undo) return;
+            const addedSet = new Set(undo.addedIds || []);
+            const prevMap = new Map((undo.prevSnapshots || []).map(t => [t.id, t]));
+            state.terms = state.terms
+                .filter(t => !addedSet.has(t.id))
+                .map(t => prevMap.has(t.id) ? prevMap.get(t.id) : t);
+            state.lastBulkSyncUndo = null;
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast(`↩️ Undid Smart Sync (${undo.updatedCount} restored, ${undo.addedCount} removed).`);
+        };
+
+        window.processImportData = (rawText) => {
+            const rows = parseBulkImportRows(rawText);
+            if (rows.length === 0) {
+                showToast("No valid rows found. Check format.", "error");
+                return;
+            }
+
+            const existingInFolder = state.terms.filter(t => t.folderId === state.activeFolderId).length;
+            const hasExplicitId = rows.some(r => Boolean(r.cardId));
+
+            // Smart Sync mode (default whenever folder already has cards OR file contains Card IDs!)
+            if (state.bulkImportMode !== 'append' && (existingInFolder > 0 || hasExplicitId)) {
+                const plan = buildBulkSyncPlan(rows, state.activeFolderId);
+                if (plan.updates.length === 0 && plan.additions.length === 0) {
+                    showToast(`✓ All ${plan.unchangedCount} cards in this deck are already identical — nothing to update!`);
+                    return;
+                }
+                state.bulkSyncPreview = plan;
+                renderApp();
+                return;
+            }
+
+            // Fresh folder or "Add New Only" mode -> direct instant import
+            const newCards = rows.map(r => {
+                const cardObj = {
+                    id: generateId(),
+                    folderId: state.activeFolderId,
+                    question: r.question,
+                    answer: r.answer,
+                    level: 0, nextReviewDate: 0, isNew: true, lastReviewedDate: 0, correct: 0, incorrect: 0
+                };
+                if (r.explanation) cardObj.explanation = r.explanation;
+                return cardObj;
+            });
+
+            state.terms = [...state.terms, ...newCards];
+            const telImp = ensureDailyTelemetry();
+            telImp.addedToday = (telImp.addedToday || 0) + newCards.length;
+            saveData();
+            state.showBulk = false;
+            renderApp();
+            showToast(`Success! Imported ${newCards.length} cards instantly.`);
         };
 
         // --- STREAMING_CHUNK:Keyboard Shortcuts ---
@@ -12242,6 +12658,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             if (e.key === 'Escape' && document.getElementById('note-image-lightbox-overlay')) {
                 e.preventDefault();
                 window.closeNoteImageLightbox();
+                return;
+            }
+            if (e.key === 'Escape' && state.bulkSyncPreview) {
+                e.preventDefault();
+                window.closeBulkSyncPreview();
                 return;
             }
             if (e.key === 'Escape' && state.showSpreadModal) {
@@ -14018,12 +14439,26 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         </div>
 
                         ${!isSpecialFilter ? (state.showBulk ? `
-                        <div class="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
-                            <h3 class="font-semibold text-slate-700 mb-2">Import to "${escapeHTML(fullPath)}"</h3>
-                            <p class="text-sm text-slate-500 mb-4">Paste directly from Excel/Sheets (Supports Question | Choices | Correct Answer | Explanation).</p>
-                            <textarea id="bulk-textarea" placeholder="Paste rows here..." class="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none resize-none h-40 font-mono text-sm whitespace-pre-wrap mb-4"></textarea>
+                        <div class="bg-white p-6 rounded-2xl shadow-sm border border-slate-200 space-y-4">
+                            <div class="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                    <h3 class="font-bold text-slate-800">Import / Sync to "${escapeHTML(fullPath)}"</h3>
+                                    <p class="text-xs text-slate-500 mt-0.5">Supports 2-col Q&amp;A (<code>Question | Answer</code>), 4-col MCQ, or exported <code>Sync TSV</code> with Card IDs.</p>
+                                </div>
+                                <div class="flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/70 text-xs font-extrabold">
+                                    <button type="button" onclick="window.setBulkImportMode('sync')" class="px-3 py-1.5 rounded-lg transition-all ${state.bulkImportMode !== 'append' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Automatically matches existing cards in this folder and updates text/formulas WITHOUT losing Level or review history!">🔄 Smart Sync (Keep Progress)</button>
+                                    <button type="button" onclick="window.setBulkImportMode('append')" class="px-3 py-1.5 rounded-lg transition-all ${state.bulkImportMode === 'append' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Always add every row as brand-new cards">➕ Add New Only</button>
+                                </div>
+                            </div>
+                            ${state.bulkImportMode !== 'append' ? `
+                            <div class="px-3.5 py-2.5 rounded-xl bg-blue-50 border border-blue-200 text-xs font-semibold text-blue-800 flex items-start gap-2">
+                                <i class="ph-fill ph-shield-check text-base text-blue-600 shrink-0 mt-0.5"></i>
+                                <span><b>Progress-Safe Re-Import:</b> Re-upload mo lang ang Google Sheets <code>.tsv</code> mo — i-uupdate niya ang nabagong tanong/formula nang <b>hindi nasisira ang Level at review schedule</b>, may <b>Before → After Preview</b> muna bago mag-save! Tip: Gamitin ang <b>Sync TSV</b> button sa ibaba kung babaguhin mo pareho ang buong tanong at sagot.</span>
+                            </div>
+                            ` : ''}
+                            <textarea id="bulk-textarea" placeholder="Paste rows here (Tab-separated from Google Sheets / Excel)..." class="w-full p-4 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none resize-none h-40 font-mono text-sm whitespace-pre-wrap"></textarea>
                             <div class="flex flex-col sm:flex-row items-center gap-4">
-                                <button onclick="window.processManualBulk()" class="w-full sm:w-auto bg-blue-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-blue-700 transition-colors">Import Pasted Text</button>
+                                <button onclick="window.processManualBulk()" class="w-full sm:w-auto bg-blue-600 text-white px-6 py-3 rounded-xl font-bold hover:bg-blue-700 transition-colors">${state.bulkImportMode !== 'append' ? '🔄 Preview Smart Sync' : 'Import Pasted Text'}</button>
                                 <span class="text-slate-400 font-bold text-sm">OR</span>
                                 <label class="w-full sm:w-auto bg-slate-800 text-white px-6 py-3 rounded-xl font-bold hover:bg-slate-900 cursor-pointer transition-colors flex items-center justify-center gap-2">
                                     <i class="ph-bold ph-file-csv text-xl"></i> Upload .TSV / .CSV
@@ -14040,6 +14475,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             </form>
                         </div>
                         `) : ''}
+
+                        ${state.lastBulkSyncUndo && state.lastBulkSyncUndo.folderId === state.activeFolderId ? `
+                        <div class="px-4 py-2.5 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-between gap-3 text-xs font-bold text-amber-900 fade-in">
+                            <span>🔄 Last Smart Sync: updated ${state.lastBulkSyncUndo.updatedCount} card${state.lastBulkSyncUndo.updatedCount === 1 ? '' : 's'} (progress kept)${state.lastBulkSyncUndo.addedCount > 0 ? ` • +${state.lastBulkSyncUndo.addedCount} new` : ''}.</span>
+                            <button type="button" onclick="window.undoLastBulkSync()" class="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 font-black shrink-0 transition-colors">↩️ Undo Sync</button>
+                        </div>
+                        ` : ''}
 
                         <div class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden flex flex-col h-[560px]">
                             <div class="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center flex-wrap gap-4">
@@ -14069,6 +14511,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                             <option value="6">Level 6</option>
                                         </select>
                                         <button onclick="window.exportFilteredCSV()" class="text-xs bg-emerald-100 hover:bg-emerald-200 text-emerald-700 px-3 py-2 rounded-md font-bold transition-colors flex items-center gap-1" title="Export Question | Choices | Correct Answer | Explanation"><i class="ph-bold ph-download-simple"></i> Excel CSV</button>
+                                        ${!isSpecialFilter ? `
+                                        <button onclick="window.exportSyncTSV()" class="text-xs bg-indigo-100 hover:bg-indigo-200 text-indigo-700 px-3 py-2 rounded-md font-bold transition-colors flex items-center gap-1" title="Export TSV with Card IDs for Google Sheets — edit anything and re-import without losing SRS progress!"><i class="ph-bold ph-arrows-clockwise"></i> Sync TSV</button>
+                                        ` : ''}
                                     </div>
                                     ${!isSpecialFilter ? `
                                     <div class="flex items-center gap-2">
@@ -20215,6 +20660,124 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             <button type="button" onclick="window.closeSpreadModal(event)" class="flex-1 py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-sm transition-colors">Close</button>
                             <button type="button" onclick="window.confirmApplyManualSpread(event)" ${spreadDueCards.length === 0 ? 'disabled' : ''} class="flex-1 py-2.5 px-4 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-black text-sm transition-all active:scale-95 shadow-sm flex items-center justify-center gap-1.5">
                                 <i class="ph-bold ph-waves"></i> Spread ${spreadDueCards.length} Cards
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                `;
+            }
+
+            // Global Smart Sync / Batch Update Preview Modal (Preserves SRS Progress!)
+            if (state.bulkSyncPreview) {
+                const plan = state.bulkSyncPreview;
+                const willUpdateCount = plan.updates.filter(u => u.action === 'update').length;
+                const extraNewCount = plan.updates.filter(u => u.action === 'add_new').length;
+                const willAddCount = plan.additions.length + extraNewCount;
+                const skippedCount = plan.updates.filter(u => u.action === 'skip').length;
+                const matchBadge = (u) => {
+                    if (u.matchType === 'id') return `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-indigo-100 text-indigo-800 border border-indigo-200">🔑 Exact ID</span>`;
+                    if (u.matchType === 'question') return `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">📝 Same Question</span>`;
+                    if (u.matchType === 'answer') return `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-100 text-blue-800 border border-blue-200">🎯 Same Answer</span>`;
+                    return `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800 border border-amber-300">✨ ~${u.similarity}% Match — Check</span>`;
+                };
+
+                content += `
+                <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4 fade-in" onclick="if(event.target===this) window.closeBulkSyncPreview()">
+                    <div class="bg-white rounded-3xl p-5 sm:p-6 max-w-2xl w-full shadow-2xl border border-slate-200 space-y-4 max-h-[90vh] flex flex-col">
+                        <div class="flex items-start justify-between gap-3 shrink-0">
+                            <div>
+                                <h3 class="text-lg font-black text-slate-900 flex items-center gap-2">
+                                    <i class="ph-fill ph-arrows-clockwise text-blue-600 text-xl"></i> Smart Sync Preview
+                                </h3>
+                                <p class="text-xs font-bold text-slate-500 mt-0.5">Deck: <b>${escapeHTML(plan.folderName)}</b> • Existing SRS Levels, Schedules &amp; Notes stay 100% intact!</p>
+                            </div>
+                            <button type="button" onclick="window.closeBulkSyncPreview()" class="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-500 transition-colors"><i class="ph-bold ph-x text-base"></i></button>
+                        </div>
+
+                        <div class="grid grid-cols-3 gap-2 shrink-0">
+                            <div class="p-2.5 rounded-2xl bg-blue-50 border border-blue-200 text-center">
+                                <div class="text-xl font-black font-mono text-blue-700">${willUpdateCount}</div>
+                                <div class="text-[10px] font-extrabold text-blue-800 uppercase">Update (Keep Lvl)</div>
+                            </div>
+                            <div class="p-2.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-center">
+                                <div class="text-xl font-black font-mono text-emerald-700">${willAddCount}</div>
+                                <div class="text-[10px] font-extrabold text-emerald-800 uppercase">Add New Cards</div>
+                            </div>
+                            <div class="p-2.5 rounded-2xl bg-slate-50 border border-slate-200 text-center">
+                                <div class="text-xl font-black font-mono text-slate-700">${plan.unchangedCount + skippedCount}</div>
+                                <div class="text-[10px] font-extrabold text-slate-500 uppercase">Unchanged / Skip</div>
+                            </div>
+                        </div>
+
+                        <div class="flex-1 overflow-y-auto custom-scrollbar space-y-3 pr-1">
+                            ${plan.updates.length > 0 ? `
+                            <div class="space-y-2.5">
+                                <div class="text-[11px] font-black uppercase tracking-wider text-slate-500">Matched Cards to Update (${plan.updates.length})</div>
+                                ${plan.updates.map(u => `
+                                    <div class="p-3.5 rounded-2xl border ${u.action === 'update' ? 'bg-slate-50 border-blue-200' : u.action === 'add_new' ? 'bg-emerald-50/70 border-emerald-200' : 'bg-slate-50 border-slate-200 opacity-60'} space-y-2">
+                                        <div class="flex flex-wrap items-center justify-between gap-2">
+                                            <div class="flex items-center gap-1.5 flex-wrap">
+                                                ${matchBadge(u)}
+                                                <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${u.isNew ? 'bg-slate-200 text-slate-700' : 'bg-purple-100 text-purple-800 border border-purple-200'}">
+                                                    ${u.isNew ? 'New Card' : `Lvl ${u.level} (${u.correct}✓ ${u.incorrect}✗) Preserved`}
+                                                </span>
+                                            </div>
+                                            <div class="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-[10px] font-extrabold">
+                                                <button type="button" onclick="window.setBulkSyncItemAction('${u.uid}', 'update')" class="px-2 py-1 rounded-md transition-all ${u.action === 'update' ? 'bg-blue-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-800'}">🔄 Update</button>
+                                                <button type="button" onclick="window.setBulkSyncItemAction('${u.uid}', 'add_new')" class="px-2 py-1 rounded-md transition-all ${u.action === 'add_new' ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-800'}">➕ New</button>
+                                                <button type="button" onclick="window.setBulkSyncItemAction('${u.uid}', 'skip')" class="px-2 py-1 rounded-md transition-all ${u.action === 'skip' ? 'bg-slate-600 text-white shadow-sm' : 'text-slate-600 hover:text-slate-800'}">Skip</button>
+                                            </div>
+                                        </div>
+
+                                        ${u.qChanged ? `
+                                        <div class="text-xs space-y-1">
+                                            <span class="text-[10px] font-black uppercase text-slate-500">Question Changed:</span>
+                                            <div class="p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 break-words"><b class="text-[10px] uppercase mr-1">Old:</b> ${escapeHTML(u.oldQuestion)}</div>
+                                            <div class="p-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 break-words"><b class="text-[10px] uppercase mr-1">New:</b> ${escapeHTML(u.newQuestion)}</div>
+                                        </div>
+                                        ` : `
+                                        <div class="text-xs font-bold text-slate-700 break-words">${escapeHTML(u.newQuestion)}</div>
+                                        `}
+
+                                        ${u.aChanged ? `
+                                        <div class="text-xs space-y-1">
+                                            <span class="text-[10px] font-black uppercase text-slate-500">Answer Changed:</span>
+                                            <div class="p-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 break-words"><b class="text-[10px] uppercase mr-1">Old:</b> ${escapeHTML(u.oldAnswer)}</div>
+                                            <div class="p-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 break-words"><b class="text-[10px] uppercase mr-1">New:</b> ${escapeHTML(u.newAnswer)}</div>
+                                        </div>
+                                        ` : ''}
+
+                                        ${u.expChanged ? `
+                                        <div class="text-xs space-y-1">
+                                            <span class="text-[10px] font-black uppercase text-slate-500">Explanation Changed:</span>
+                                            <div class="p-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 break-words"><b class="text-[10px] uppercase mr-1">New:</b> ${escapeHTML(u.newExplanation)}</div>
+                                        </div>
+                                        ` : ''}
+                                    </div>
+                                `).join('')}
+                            </div>
+                            ` : ''}
+
+                            ${plan.additions.length > 0 ? `
+                            <div class="space-y-1.5">
+                                <div class="text-[11px] font-black uppercase tracking-wider text-emerald-700">New Cards to Add (${plan.additions.length})</div>
+                                <div class="rounded-2xl border border-emerald-200 bg-emerald-50/40 divide-y divide-slate-200 max-h-40 overflow-y-auto">
+                                    ${plan.additions.slice(0, 20).map(a => `
+                                        <div class="p-2.5 text-xs">
+                                            <div class="font-bold text-slate-800 truncate">${escapeHTML(a.question)}</div>
+                                            <div class="text-[11px] text-slate-600 truncate mt-0.5">${escapeHTML(a.answer)}</div>
+                                        </div>
+                                    `).join('')}
+                                    ${plan.additions.length > 20 ? `<div class="p-2 text-center text-[11px] font-bold text-slate-500">+ ${plan.additions.length - 20} more new cards…</div>` : ''}
+                                </div>
+                            </div>
+                            ` : ''}
+                        </div>
+
+                        <div class="flex gap-2.5 pt-3 border-t border-slate-100 shrink-0">
+                            <button type="button" onclick="window.closeBulkSyncPreview()" class="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-sm transition-colors">Cancel</button>
+                            <button type="button" onclick="window.applyBulkSyncPreview()" ${willUpdateCount === 0 && willAddCount === 0 ? 'disabled' : ''} class="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-black text-sm transition-all active:scale-95 shadow-sm flex items-center justify-center gap-1.5">
+                                <i class="ph-bold ph-check-circle text-base"></i> Apply Sync (${willUpdateCount} Update • ${willAddCount} New)
                             </button>
                         </div>
                     </div>
