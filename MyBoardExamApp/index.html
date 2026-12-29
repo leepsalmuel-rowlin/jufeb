@@ -487,6 +487,9 @@
             hideFolderSidebar: false, // Toggleable File Explorer panel visibility
             parkingLotFilter: false, // View/filter Parking Lot cards
             erroneousFilter: false, // View/filter Erroneous Tracker cards
+            trashFilter: false, // View/filter Recycle Bin (soft-deleted cards)
+            trash: [], // Recycle Bin soft-deleted cards
+            deleteFolderModal: null, // Safe Delete Folder confirmation modal state
             geminiApiKey: '', // Synced per-account via Firebase Vault & localStorage (never hardcoded in GitHub)
             geminiModel: 'auto', // General AI model (TTS / Taglish) — 'auto' discovers 500 RPD Flash-Lite / 14.4k RPD Gemma
             keywordAiModel: 'gemini-4-hydrogen:low', // Dedicated model for Keywords & Explanation (Hydrogen Low / Neon Low / Auto)
@@ -930,6 +933,13 @@
             if (savedActivityLog) {
                 try { state.activityLog = JSON.parse(savedActivityLog) || {}; } catch (e) { state.activityLog = {}; }
             }
+            const savedTrash = localStorage.getItem('elementVaultTrash');
+            if (savedTrash) {
+                try {
+                    const parsedTrash = JSON.parse(savedTrash);
+                    if (Array.isArray(parsedTrash)) state.trash = parsedTrash;
+                } catch (e) { state.trash = []; }
+            }
             if (savedTopPrefs) {
                 try {
                     const tp = JSON.parse(savedTopPrefs);
@@ -1046,6 +1056,9 @@
             safeLocalStorageSet('elementVaultHistory', JSON.stringify(state.history));
             if (state.activityLog) {
                 safeLocalStorageSet('elementVaultActivityLog', JSON.stringify(state.activityLog));
+            }
+            if (Array.isArray(state.trash)) {
+                safeLocalStorageSet('elementVaultTrash', JSON.stringify(cleanTermsForStorage(state.trash, true).slice(0, 500)));
             }
             if (state.geminiApiKey !== undefined) {
                 safeLocalStorageSet('elementVaultGeminiKey', state.geminiApiKey || '');
@@ -1437,6 +1450,9 @@
                     }
 
                     // 5) Smart-Merge Daily Telemetry (Topnotcher Orders, Micro-Wins, Clean Blocks, Pace)
+                    if (Array.isArray(data.trash)) {
+                        state.trash = data.trash;
+                    }
                     if (data.dailyTelemetry && typeof data.dailyTelemetry === 'object') {
                         const { merged, localHadNewerData } = mergeDailyTelemetryMaps(state.dailyTelemetry, data.dailyTelemetry);
                         state.dailyTelemetry = merged;
@@ -1616,6 +1632,7 @@
                         vaultUpdatedAt: nowTs,
                         history: state.history || {},
                         activityLog: state.activityLog || {},
+                        trash: cleanTermsForStorage(state.trash || [], true).slice(0, 500),
                         dailyTelemetry: pruneDailyTelemetryForCloud(state.dailyTelemetry, 21),
                         orderThrottle: state.orderThrottle || {},
                         topnotcherPrefs: {
@@ -10978,7 +10995,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
         window.setParkingLotFilter = (enabled) => {
             state.parkingLotFilter = enabled;
-            if (enabled) state.erroneousFilter = false;
+            if (enabled) { state.erroneousFilter = false; state.trashFilter = false; }
             state.selectedTerms = [];
             renderApp();
         };
@@ -11003,7 +11020,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
         window.setErroneousFilter = (enabled) => {
             state.erroneousFilter = enabled;
-            if (enabled) state.parkingLotFilter = false;
+            if (enabled) { state.parkingLotFilter = false; state.trashFilter = false; }
+            state.selectedTerms = [];
+            renderApp();
+        };
+
+        window.setTrashFilter = (enabled) => {
+            state.trashFilter = enabled;
+            if (enabled) { state.parkingLotFilter = false; state.erroneousFilter = false; }
             state.selectedTerms = [];
             renderApp();
         };
@@ -11066,6 +11090,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             state.activeFolderId = id;
             state.parkingLotFilter = false;
             state.erroneousFilter = false;
+            state.trashFilter = false;
             state.selectedTerms = [];
             renderApp();
         };
@@ -11082,6 +11107,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             state.activeFolderId = folderId;
             state.parkingLotFilter = false;
             state.erroneousFilter = false;
+            state.trashFilter = false;
             state.selectedTerms = [];
             if (hasChildren) {
                 if (state.expandedFolders.includes(folderId)) {
@@ -11494,11 +11520,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         };
 
         window.toggleSelectAll = () => {
-            const activeTerms = state.parkingLotFilter
-                ? state.terms.filter(t => t.parkingLot)
-                : state.erroneousFilter
-                    ? state.terms.filter(t => t.isErroneous)
-                    : state.terms.filter(t => t.folderId === state.activeFolderId);
+            const activeTerms = state.trashFilter
+                ? (state.trash || [])
+                : state.parkingLotFilter
+                    ? state.terms.filter(t => t.parkingLot)
+                    : state.erroneousFilter
+                        ? state.terms.filter(t => t.isErroneous)
+                        : state.terms.filter(t => t.folderId === state.activeFolderId);
             const allSelected = activeTerms.length > 0 && activeTerms.every(t => state.selectedTerms.includes(t.id));
             if (allSelected) {
                 state.selectedTerms = state.selectedTerms.filter(id => !activeTerms.find(t => t.id === id));
@@ -11509,15 +11537,53 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             renderApp();
         };
 
+        function moveCardsToTrash(cardsToTrash) {
+            if (!Array.isArray(cardsToTrash) || cardsToTrash.length === 0) return 0;
+            const idSet = new Set(cardsToTrash.map(c => c.id));
+            const nowTs = Date.now();
+            const wrapped = cardsToTrash.map(c => ({
+                ...c,
+                deletedAt: nowTs,
+                originalFolderId: c.folderId,
+                originalFolderPath: getFolderFullPath(c.folderId, state.folders)
+            }));
+            state.terms = state.terms.filter(t => !idSet.has(t.id));
+            state.trash = [...wrapped, ...(state.trash || [])].slice(0, 500);
+            return wrapped.length;
+        }
+
+        function getFolderDescendantIds(rootId) {
+            const ids = [rootId];
+            let frontier = [rootId];
+            while (frontier.length > 0) {
+                const children = state.folders.filter(f => frontier.includes(f.parentId)).map(f => f.id);
+                children.forEach(cid => { if (!ids.includes(cid)) ids.push(cid); });
+                frontier = children;
+            }
+            return ids;
+        }
+
         window.deleteSelectedTerms = () => {
             if (state.selectedTerms.length === 0) return;
-            if (confirm(`Are you sure you want to delete ${state.selectedTerms.length} selected cards?`)) {
-                state.terms = state.terms.filter(t => !state.selectedTerms.includes(t.id));
-                state.selectedTerms = [];
-                saveData();
-                renderApp();
-                showToast("Selected cards deleted successfully.");
+            if (state.trashFilter) {
+                if (confirm(`Permanently delete ${state.selectedTerms.length} selected cards from Recycle Bin? This cannot be undone.`)) {
+                    const selSet = new Set(state.selectedTerms);
+                    state.trash = (state.trash || []).filter(t => !selSet.has(t.id));
+                    state.selectedTerms = [];
+                    saveData();
+                    if (window.saveToCloud) window.saveToCloud(true);
+                    renderApp();
+                    showToast("Permanently deleted selected cards.");
+                }
+                return;
             }
+            const toTrash = state.terms.filter(t => state.selectedTerms.includes(t.id));
+            const moved = moveCardsToTrash(toTrash);
+            state.selectedTerms = [];
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast(`🗑️ Moved ${moved} card${moved === 1 ? '' : 's'} to Recycle Bin.`);
         };
 
         window.createFolder = (event, parentId = null) => {
@@ -11607,25 +11673,162 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
         window.deleteFolder = (event, id) => {
             if (event) event.stopPropagation();
-            let fallbackFolder = state.folders.find(f => f.id !== id)?.id || 'mdsp';
-            if (state.folders.length <= 1) return showToast("Cannot delete the last folder.", "error");
+            const targetFolder = state.folders.find(f => f.id === id);
+            if (!targetFolder) return;
+            const descendantIds = getFolderDescendantIds(id);
+            const remainingFolders = state.folders.filter(f => !descendantIds.includes(f.id));
+            if (remainingFolders.length === 0) {
+                return showToast("Cannot delete the last remaining folder.", "error");
+            }
+            const directCount = state.terms.filter(t => t.folderId === id).length;
+            const totalCardCount = state.terms.filter(t => descendantIds.includes(t.folderId)).length;
+            const subFolderCount = Math.max(0, descendantIds.length - 1);
 
-            state.terms = state.terms.map(t => t.folderId === id ? { ...t, folderId: fallbackFolder } : t);
-            state.folders = state.folders.filter(f => f.id !== id).map(f => f.parentId === id ? { ...f, parentId: null } : f);
-            
-            if (state.activeFolderId === id) state.activeFolderId = fallbackFolder;
-            if (state.studyFolderId === id) state.studyFolderId = 'all';
-            
-            saveData();
+            state.deleteFolderModal = {
+                folderId: id,
+                folderName: targetFolder.name,
+                fullPath: getFolderFullPath(id, state.folders),
+                descendantIds,
+                directCount,
+                totalCardCount,
+                subFolderCount,
+                mode: 'trash', // 'trash' | 'move' | 'permanent'
+                moveTargetId: remainingFolders[0].id
+            };
             renderApp();
-            showToast("Folder deleted and terms moved.");
+        };
+
+        window.setDeleteFolderModalMode = (mode) => {
+            if (!state.deleteFolderModal) return;
+            if (['trash', 'move', 'permanent'].includes(mode)) {
+                state.deleteFolderModal.mode = mode;
+                renderApp();
+            }
+        };
+
+        window.setDeleteFolderMoveTarget = (folderId) => {
+            if (!state.deleteFolderModal) return;
+            state.deleteFolderModal.moveTargetId = folderId;
+        };
+
+        window.closeDeleteFolderModal = () => {
+            state.deleteFolderModal = null;
+            renderApp();
+        };
+
+        window.confirmDeleteFolderModal = () => {
+            const m = state.deleteFolderModal;
+            if (!m) return;
+            const descendantIds = getFolderDescendantIds(m.folderId);
+            const descSet = new Set(descendantIds);
+            const remainingFolders = state.folders.filter(f => !descSet.has(f.id));
+            if (remainingFolders.length === 0) {
+                state.deleteFolderModal = null;
+                renderApp();
+                return showToast("Cannot delete the last remaining folder.", "error");
+            }
+
+            const affectedCards = state.terms.filter(t => descSet.has(t.folderId));
+            let toastMsg = '';
+
+            if (m.mode === 'move') {
+                const destId = remainingFolders.some(f => f.id === m.moveTargetId) ? m.moveTargetId : remainingFolders[0].id;
+                const destName = getFolderFullPath(destId, remainingFolders);
+                state.terms = state.terms.map(t => descSet.has(t.folderId) ? { ...t, folderId: destId } : t);
+                state.folders = remainingFolders;
+                toastMsg = `📦 Moved ${affectedCards.length} card${affectedCards.length === 1 ? '' : 's'} to "${destName}" & deleted "${m.folderName}".`;
+            } else if (m.mode === 'permanent') {
+                state.terms = state.terms.filter(t => !descSet.has(t.folderId));
+                state.folders = remainingFolders;
+                toastMsg = `❌ Permanently deleted "${m.folderName}" and ${affectedCards.length} card${affectedCards.length === 1 ? '' : 's'}.`;
+            } else {
+                // Default SAFE mode: move all cards inside deleted folder/subfolders straight to Recycle Bin!
+                const trashedCount = moveCardsToTrash(affectedCards);
+                state.folders = remainingFolders;
+                toastMsg = trashedCount > 0
+                    ? `🗑️ Deleted "${m.folderName}" — ${trashedCount} card${trashedCount === 1 ? '' : 's'} moved to Recycle Bin (restorable anytime!).`
+                    : `🗑️ Deleted empty folder "${m.folderName}".`;
+            }
+
+            if (descSet.has(state.activeFolderId)) state.activeFolderId = remainingFolders[0].id;
+            if (descSet.has(state.studyFolderId)) state.studyFolderId = 'all';
+            state.deleteFolderModal = null;
+
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast(toastMsg);
         };
 
         window.deleteTerm = (id) => {
-            state.terms = state.terms.filter(t => t.id !== id);
+            const card = state.terms.find(t => t.id === id);
+            if (!card) return;
+            moveCardsToTrash([card]);
             saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
             renderApp();
-            showToast("Card deleted.");
+            showToast("🗑️ Card moved to Recycle Bin.");
+        };
+
+        window.restoreTrashedCard = (id, targetFolderId = null) => {
+            const item = (state.trash || []).find(t => t.id === id);
+            if (!item) return;
+            const destId = (targetFolderId && state.folders.some(f => f.id === targetFolderId))
+                ? targetFolderId
+                : (item.originalFolderId && state.folders.some(f => f.id === item.originalFolderId))
+                    ? item.originalFolderId
+                    : state.activeFolderId || state.folders[0]?.id || 'mdsp';
+            const { deletedAt, originalFolderId, originalFolderPath, ...restoredCard } = item;
+            restoredCard.folderId = destId;
+            state.terms = [...state.terms, restoredCard];
+            state.trash = (state.trash || []).filter(t => t.id !== id);
+            state.selectedTerms = state.selectedTerms.filter(sid => sid !== id);
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast(`↩️ Restored card to "${getFolderFullPath(destId, state.folders)}".`);
+        };
+
+        window.restoreSelectedOrAllTrash = () => {
+            const list = state.selectedTerms.length > 0
+                ? (state.trash || []).filter(t => state.selectedTerms.includes(t.id))
+                : [...(state.trash || [])];
+            if (list.length === 0) return;
+            const fallbackId = state.activeFolderId || state.folders[0]?.id || 'mdsp';
+            const restoreSet = new Set(list.map(t => t.id));
+            const restored = list.map(item => {
+                const { deletedAt, originalFolderId, originalFolderPath, ...card } = item;
+                card.folderId = (originalFolderId && state.folders.some(f => f.id === originalFolderId)) ? originalFolderId : fallbackId;
+                return card;
+            });
+            state.terms = [...state.terms, ...restored];
+            state.trash = (state.trash || []).filter(t => !restoreSet.has(t.id));
+            state.selectedTerms = [];
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast(`↩️ Restored ${restored.length} card${restored.length === 1 ? '' : 's'} from Recycle Bin!`);
+        };
+
+        window.deleteTrashedCardForever = (id) => {
+            state.trash = (state.trash || []).filter(t => t.id !== id);
+            state.selectedTerms = state.selectedTerms.filter(sid => sid !== id);
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast("Card permanently deleted.");
+        };
+
+        window.emptyRecycleBin = () => {
+            const cnt = (state.trash || []).length;
+            if (cnt === 0) return;
+            if (!confirm(`Permanently delete ALL ${cnt} cards in Recycle Bin? This cannot be undone.`)) return;
+            state.trash = [];
+            state.selectedTerms = [];
+            saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
+            renderApp();
+            showToast(`🔥 Emptied Recycle Bin (${cnt} cards permanently deleted).`);
         };
 
         window.startEditTerm = (id, event) => {
@@ -11768,13 +11971,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         };
 
         window.bulkDeleteTerms = () => {
-            const initialLength = state.terms.length;
-            state.terms = state.terms.filter(t => t.folderId !== state.activeFolderId);
-            const removedCount = initialLength - state.terms.length;
-            
+            const toTrash = state.terms.filter(t => t.folderId === state.activeFolderId);
+            if (toTrash.length === 0) return;
+            const moved = moveCardsToTrash(toTrash);
             saveData();
+            if (window.saveToCloud) window.saveToCloud(true);
             renderApp();
-            showToast(`Deck Emptied. Removed ${removedCount} cards.`);
+            showToast(`🗑️ Deck Emptied — moved ${moved} card${moved === 1 ? '' : 's'} to Recycle Bin.`);
         };
 
         // Upgraded Excel/CSV Export: Question | Choices | Correct Answer | Explanation
@@ -12152,7 +12355,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
 
         // --- STREAMING_CHUNK:Data Import and Export ---
         window.exportBackup = () => {
-            const backupData = { folders: state.folders, terms: cleanTermsForStorage(state.terms), history: state.history, activityLog: state.activityLog || {} };
+            const backupData = { folders: state.folders, terms: cleanTermsForStorage(state.terms), trash: cleanTermsForStorage(state.trash || [], true), history: state.history, activityLog: state.activityLog || {} };
             const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(backupData));
             const downloadAnchorNode = document.createElement('a');
             downloadAnchorNode.setAttribute("href", dataStr);
@@ -12172,10 +12375,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     if (data.folders && data.terms) {
                         state.folders = data.folders;
                         state.terms = data.terms;
+                        state.trash = Array.isArray(data.trash) ? data.trash : [];
                         if (data.history) state.history = data.history;
                         if (data.activityLog && typeof data.activityLog === 'object') state.activityLog = data.activityLog;
                         ensureValidActiveFolder();
                         saveData();
+                        if (window.saveToCloud) window.saveToCloud(true);
                         renderApp();
                         showToast("Offline Backup restored instantly! Success.");
                     }
@@ -12658,6 +12863,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             if (e.key === 'Escape' && document.getElementById('note-image-lightbox-overlay')) {
                 e.preventDefault();
                 window.closeNoteImageLightbox();
+                return;
+            }
+            if (e.key === 'Escape' && state.deleteFolderModal) {
+                e.preventDefault();
+                window.closeDeleteFolderModal();
                 return;
             }
             if (e.key === 'Escape' && state.bulkSyncPreview) {
@@ -14219,17 +14429,22 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         function renderDatabase() {
             const parkedAll = state.terms.filter(t => t.parkingLot);
             const erroneousAll = state.terms.filter(t => t.isErroneous);
-            const isSpecialFilter = state.parkingLotFilter || state.erroneousFilter;
-            const activeTerms = state.parkingLotFilter
-                ? parkedAll
-                : state.erroneousFilter
-                    ? erroneousAll
-                    : state.terms.filter(t => t.folderId === state.activeFolderId);
-            const fullPath = state.parkingLotFilter
-                ? '🚩 Parking Lot (Flagged Cards for Review)'
-                : state.erroneousFilter
-                    ? '⚠️ Erroneous Questions Tracker'
-                    : getFolderFullPath(state.activeFolderId, state.folders);
+            const trashAll = Array.isArray(state.trash) ? state.trash : [];
+            const isSpecialFilter = state.parkingLotFilter || state.erroneousFilter || state.trashFilter;
+            const activeTerms = state.trashFilter
+                ? trashAll
+                : state.parkingLotFilter
+                    ? parkedAll
+                    : state.erroneousFilter
+                        ? erroneousAll
+                        : state.terms.filter(t => t.folderId === state.activeFolderId);
+            const fullPath = state.trashFilter
+                ? '🗑️ Recycle Bin (Deleted Cards — Restorable)'
+                : state.parkingLotFilter
+                    ? '🚩 Parking Lot (Flagged Cards for Review)'
+                    : state.erroneousFilter
+                        ? '⚠️ Erroneous Questions Tracker'
+                        : getFolderFullPath(state.activeFolderId, state.folders);
             
             // Checkbox logic variables
             const allSelected = activeTerms.length > 0 && activeTerms.every(t => state.selectedTerms.includes(t.id));
@@ -14238,10 +14453,53 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             if (activeTerms.length === 0) {
                 termsHtml = `
                 <div class="p-12 text-center text-slate-400 space-y-2">
-                    <i class="ph-bold ${state.parkingLotFilter ? 'ph-flag-checkered text-emerald-400' : state.erroneousFilter ? 'ph-warning-octagon text-rose-400' : 'ph-cards'} text-4xl block mx-auto"></i>
-                    <p class="font-bold text-sm text-slate-600">${state.parkingLotFilter ? 'Parking Lot is clear! No flagged cards remaining.' : state.erroneousFilter ? 'No cards marked as Erroneous yet.' : 'This folder has no direct cards.'}</p>
-                    <p class="text-xs text-slate-400">${state.parkingLotFilter ? 'Flag cards during your review sessions whenever you have lingering questions.' : state.erroneousFilter ? 'Click the "Erroneous" button on any card during review to track defective questions, true answers, and notes.' : 'Select a subfolder in the File Explorer or add/import cards above.'}</p>
+                    <i class="ph-bold ${state.trashFilter ? 'ph-trash text-slate-400' : state.parkingLotFilter ? 'ph-flag-checkered text-emerald-400' : state.erroneousFilter ? 'ph-warning-octagon text-rose-400' : 'ph-cards'} text-4xl block mx-auto"></i>
+                    <p class="font-bold text-sm text-slate-600">${state.trashFilter ? 'Recycle Bin is empty!' : state.parkingLotFilter ? 'Parking Lot is clear! No flagged cards remaining.' : state.erroneousFilter ? 'No cards marked as Erroneous yet.' : 'This folder has no direct cards.'}</p>
+                    <p class="text-xs text-slate-400">${state.trashFilter ? 'Deleted folders and cards land here safely instead of cluttering other decks — restore anytime or empty permanently.' : state.parkingLotFilter ? 'Flag cards during your review sessions whenever you have lingering questions.' : state.erroneousFilter ? 'Click the "Erroneous" button on any card during review to track defective questions, true answers, and notes.' : 'Select a subfolder in the File Explorer or add/import cards above.'}</p>
                 </div>`;
+            } else if (state.trashFilter) {
+                const defaultRestoreId = state.activeFolderId || state.folders[0]?.id || 'mdsp';
+                activeTerms.forEach(t => {
+                    const isNewBadge = t.isNew
+                        ? '<span class="px-2 py-1 rounded text-xs font-bold bg-blue-100 text-blue-700">NEW</span>'
+                        : `<span class="px-2 py-1 rounded text-xs font-bold bg-slate-200 text-slate-600">LVL ${t.level}</span>`;
+                    const isChecked = state.selectedTerms.includes(t.id);
+                    const { stem } = parseQuestionAndChoices(t.question);
+                    const origExists = t.originalFolderId && state.folders.some(f => f.id === t.originalFolderId);
+                    const restoreTargetId = origExists ? t.originalFolderId : defaultRestoreId;
+                    const delDateStr = t.deletedAt ? new Date(t.deletedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+                    let restoreOptsHtml = '';
+                    state.folders.forEach(f => {
+                        restoreOptsHtml += `<option value="${f.id}" ${f.id === restoreTargetId ? 'selected' : ''}>${escapeHTML(getFolderFullPath(f.id, state.folders))}</option>`;
+                    });
+                    termsHtml += `
+                    <div class="p-4 flex flex-col sm:flex-row sm:items-start justify-between hover:bg-slate-50 transition-colors gap-4">
+                        <div class="flex items-start gap-3 flex-1 min-w-0">
+                            <input type="checkbox" ${isChecked ? 'checked' : ''} onclick="window.toggleTermSelect('${t.id}')" class="mt-1 w-4 h-4 rounded text-blue-600 border-slate-300 cursor-pointer shrink-0">
+                            <div class="flex-1 min-w-0 space-y-1.5">
+                                <div class="flex flex-wrap items-center gap-1.5 text-[10px] font-bold text-slate-500">
+                                    <span class="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600">From: ${escapeHTML(t.originalFolderPath || 'Deleted Folder')}</span>
+                                    ${delDateStr ? `<span>• Deleted ${escapeHTML(delDateStr)}</span>` : ''}
+                                </div>
+                                <p class="font-bold text-slate-800 line-clamp-2 text-sm">${escapeHTML(stem)}</p>
+                                <span class="inline-block text-xs font-bold text-blue-700 bg-blue-50 px-2 py-0.5 rounded border border-blue-100 max-w-full truncate">${escapeHTML(t.answer || '')}</span>
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
+                            ${isNewBadge}
+                            <select id="trash-dest-${t.id}" class="text-xs border border-slate-200 rounded-md p-1 bg-white max-w-[130px] outline-none" title="Folder to restore into">
+                                ${restoreOptsHtml}
+                            </select>
+                            <button onclick="window.restoreTrashedCard('${t.id}', document.getElementById('trash-dest-${t.id}')?.value)" class="px-2.5 py-1.5 rounded-lg text-xs font-extrabold bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-200 flex items-center gap-1 transition-colors" title="Restore card back to folder">
+                                <i class="ph-bold ph-arrow-u-up-left"></i> Restore
+                            </button>
+                            <button onclick="window.deleteTrashedCardForever('${t.id}')" class="p-1.5 text-rose-500 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors" title="Delete Forever">
+                                <i class="ph-fill ph-x-circle text-lg"></i>
+                            </button>
+                        </div>
+                    </div>
+                    `;
+                });
             } else {
                 activeTerms.forEach(t => {
                     const isNewBadge = t.isNew
@@ -14361,6 +14619,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     </span>
                                     <span class="px-2 py-0.5 text-xs font-black rounded-full ${erroneousAll.length > 0 ? 'bg-rose-500 text-white' : 'bg-slate-200 text-slate-600'}">${erroneousAll.length}</span>
                                 </button>
+                                <button onclick="window.setTrashFilter(!state.trashFilter)" class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl font-bold text-sm transition-all border ${state.trashFilter ? 'bg-slate-100 border-slate-300 text-slate-900 shadow-sm' : 'bg-slate-50/80 border-slate-200/80 text-slate-700 hover:bg-slate-100'}">
+                                    <span class="flex items-center gap-2">
+                                        <i class="ph-fill ph-trash text-slate-500 text-lg"></i>
+                                        <span>Recycle Bin (Trash)</span>
+                                    </span>
+                                    <span class="px-2 py-0.5 text-xs font-black rounded-full ${trashAll.length > 0 ? 'bg-slate-700 text-white' : 'bg-slate-200 text-slate-600'}">${trashAll.length}</span>
+                                </button>
                             </div>
 
                             <div class="space-y-1 mb-5 flex-1 overflow-y-auto pr-1 custom-scrollbar min-h-[260px]">
@@ -14427,6 +14692,18 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     <button onclick="window.setErroneousFilter(false)" class="flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl font-bold transition-colors text-xs md:text-sm">
                                         Back to Deck
                                     </button>
+                                ` : state.trashFilter ? `
+                                    ${trashAll.length > 0 ? `
+                                    <button onclick="window.restoreSelectedOrAllTrash()" class="flex items-center justify-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl font-bold transition-colors text-xs md:text-sm shadow-sm">
+                                        <i class="ph-bold ph-arrow-u-up-left"></i> ${state.selectedTerms.length > 0 ? `Restore Selected (${state.selectedTerms.length})` : `Restore All (${trashAll.length})`}
+                                    </button>
+                                    <button onclick="window.emptyRecycleBin()" class="flex items-center justify-center gap-1.5 bg-rose-100 hover:bg-rose-200 text-rose-700 px-3.5 py-2 rounded-xl font-bold transition-colors text-xs md:text-sm">
+                                        <i class="ph-bold ph-fire"></i> Empty Bin
+                                    </button>
+                                    ` : ''}
+                                    <button onclick="window.setTrashFilter(false)" class="flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 px-3 py-2 rounded-xl font-bold transition-colors text-xs md:text-sm">
+                                        Back to Deck
+                                    </button>
                                 ` : `
                                     <button onclick="window.removeDuplicates()" class="flex items-center justify-center gap-2 bg-rose-100 hover:bg-rose-200 text-rose-700 px-3.5 py-2 rounded-xl font-bold transition-colors text-xs md:text-sm">
                                         <i class="ph-bold ph-broom"></i> Clean Duplicates
@@ -14487,16 +14764,17 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             <div class="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center flex-wrap gap-4">
                                 <div class="flex items-center gap-3">
                                     <input type="checkbox" ${allSelected ? 'checked' : ''} onclick="window.toggleSelectAll()" class="w-5 h-5 rounded text-blue-600 border-slate-300 cursor-pointer shadow-sm">
-                                    <span class="font-semibold text-slate-700">${state.parkingLotFilter ? `Parked Cards (${activeTerms.length})` : state.erroneousFilter ? `Erroneous Cards (${activeTerms.length})` : `Cards (${activeTerms.length})`}</span>
+                                    <span class="font-semibold text-slate-700">${state.trashFilter ? `Recycle Bin (${activeTerms.length})` : state.parkingLotFilter ? `Parked Cards (${activeTerms.length})` : state.erroneousFilter ? `Erroneous Cards (${activeTerms.length})` : `Cards (${activeTerms.length})`}</span>
                                 </div>
                                 ${activeTerms.length > 0 ? `
                                 <div class="flex flex-wrap items-center gap-2">
                                     ${state.selectedTerms.length > 0 ? `
                                         <button onclick="window.deleteSelectedTerms()" class="text-xs bg-red-500 hover:bg-red-600 text-white px-3 py-2 rounded-md font-bold transition-colors flex items-center gap-1 shadow-sm mr-2">
-                                            <i class="ph-bold ph-trash"></i> Delete (${state.selectedTerms.length})
+                                            <i class="ph-bold ph-trash"></i> ${state.trashFilter ? `Delete Forever (${state.selectedTerms.length})` : `Move to Bin (${state.selectedTerms.length})`}
                                         </button>
                                         <div class="w-px h-6 bg-slate-300 mr-1"></div>
                                     ` : ''}
+                                    ${!state.trashFilter ? `
                                     <div class="flex items-center gap-1 border-r border-slate-200 pr-2 mr-1">
                                         <select id="export-level-select" class="text-xs border border-slate-200 rounded-md p-2 bg-white outline-none cursor-pointer">
                                             <option value="all">All Levels</option>
@@ -14515,6 +14793,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                         <button onclick="window.exportSyncTSV()" class="text-xs bg-indigo-100 hover:bg-indigo-200 text-indigo-700 px-3 py-2 rounded-md font-bold transition-colors flex items-center gap-1" title="Export TSV with Card IDs for Google Sheets — edit anything and re-import without losing SRS progress!"><i class="ph-bold ph-arrows-clockwise"></i> Sync TSV</button>
                                         ` : ''}
                                     </div>
+                                    ` : ''}
                                     ${!isSpecialFilter ? `
                                     <div class="flex items-center gap-2">
                                         <select id="bulk-move-select" class="text-xs border border-slate-200 rounded-md p-2 bg-white outline-none cursor-pointer max-w-[150px]">
@@ -20778,6 +21057,64 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             <button type="button" onclick="window.closeBulkSyncPreview()" class="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-sm transition-colors">Cancel</button>
                             <button type="button" onclick="window.applyBulkSyncPreview()" ${willUpdateCount === 0 && willAddCount === 0 ? 'disabled' : ''} class="flex-1 py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-black text-sm transition-all active:scale-95 shadow-sm flex items-center justify-center gap-1.5">
                                 <i class="ph-bold ph-check-circle text-base"></i> Apply Sync (${willUpdateCount} Update • ${willAddCount} New)
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                `;
+            }
+
+            // Safe Delete Folder Confirmation Modal (Recycle Bin / Move / Permanent)
+            if (state.deleteFolderModal) {
+                const dm = state.deleteFolderModal;
+                const descSet = new Set(dm.descendantIds || [dm.folderId]);
+                const destFolders = state.folders.filter(f => !descSet.has(f.id));
+                content += `
+                <div class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 fade-in" onclick="if(event.target===this) window.closeDeleteFolderModal()">
+                    <div class="bg-white rounded-3xl p-5 sm:p-6 max-w-md w-full shadow-2xl border border-slate-200 space-y-4">
+                        <div class="flex items-start justify-between gap-3">
+                            <div>
+                                <h3 class="text-lg font-black text-slate-900 flex items-center gap-2">
+                                    <i class="ph-fill ph-trash text-rose-600 text-xl"></i> Delete Folder?
+                                </h3>
+                                <p class="text-xs font-bold text-slate-500 mt-0.5 break-words">${escapeHTML(dm.fullPath)}</p>
+                            </div>
+                            <button type="button" onclick="window.closeDeleteFolderModal()" class="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-500 transition-colors"><i class="ph-bold ph-x text-base"></i></button>
+                        </div>
+
+                        <div class="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900 flex items-center gap-2">
+                            <i class="ph-fill ph-folder-notch-open text-amber-600 text-lg shrink-0"></i>
+                            <span>Contains <b>${dm.totalCardCount}</b> card${dm.totalCardCount === 1 ? '' : 's'}${dm.subFolderCount > 0 ? ` across <b>${dm.subFolderCount}</b> subfolder${dm.subFolderCount === 1 ? '' : 's'}` : ''}.</span>
+                        </div>
+
+                        <div class="space-y-2">
+                            <button type="button" onclick="window.setDeleteFolderModalMode('trash')" class="w-full text-left p-3 rounded-2xl border-2 transition-all ${dm.mode === 'trash' ? 'border-blue-500 bg-blue-50' : 'border-slate-200 bg-slate-50 hover:bg-slate-100'}">
+                                <div class="text-xs font-black ${dm.mode === 'trash' ? 'text-blue-800' : 'text-slate-800'}">🗑️ Move Folder &amp; ${dm.totalCardCount} Cards to Recycle Bin (Recommended)</div>
+                                <div class="text-[11px] font-medium text-slate-600 mt-0.5">Mawawala agad sa decks at review queue — hindi matatapon sa ibang folder, at puwedeng i-restore anytime sa Recycle Bin!</div>
+                            </button>
+
+                            ${dm.totalCardCount > 0 && destFolders.length > 0 ? `
+                            <div onclick="window.setDeleteFolderModalMode('move')" class="w-full text-left p-3 rounded-2xl border-2 cursor-pointer transition-all ${dm.mode === 'move' ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200 bg-slate-50 hover:bg-slate-100'}">
+                                <div class="text-xs font-black ${dm.mode === 'move' ? 'text-emerald-800' : 'text-slate-800'}">📦 Move ${dm.totalCardCount} Cards to Another Folder First</div>
+                                <div class="text-[11px] font-medium text-slate-600 mt-0.5">Ikaw mismo ang pipili kung saang folder ililipat ang mga cards bago burahin ang folder.</div>
+                                ${dm.mode === 'move' ? `
+                                <select onchange="window.setDeleteFolderMoveTarget(this.value)" onclick="event.stopPropagation()" class="mt-2 w-full text-xs font-bold p-2 rounded-xl border border-emerald-300 bg-white outline-none">
+                                    ${destFolders.map(f => `<option value="${f.id}" ${f.id === dm.moveTargetId ? 'selected' : ''}>${escapeHTML(getFolderFullPath(f.id, state.folders))}</option>`).join('')}
+                                </select>
+                                ` : ''}
+                            </div>
+                            ` : ''}
+
+                            <button type="button" onclick="window.setDeleteFolderModalMode('permanent')" class="w-full text-left p-3 rounded-2xl border-2 transition-all ${dm.mode === 'permanent' ? 'border-rose-500 bg-rose-50' : 'border-slate-200 bg-slate-50 hover:bg-slate-100'}">
+                                <div class="text-xs font-black ${dm.mode === 'permanent' ? 'text-rose-800' : 'text-slate-800'}">❌ Permanently Delete Folder &amp; All Cards</div>
+                                <div class="text-[11px] font-medium text-slate-600 mt-0.5">Burado nang tuluyan (hindi na dadaan sa Recycle Bin, hindi na maibabalik).</div>
+                            </button>
+                        </div>
+
+                        <div class="flex gap-2.5 pt-2 border-t border-slate-100">
+                            <button type="button" onclick="window.closeDeleteFolderModal()" class="px-5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-sm transition-colors">Cancel</button>
+                            <button type="button" onclick="window.confirmDeleteFolderModal()" class="flex-1 py-2.5 px-4 rounded-xl font-black text-sm text-white transition-all active:scale-95 shadow-sm ${dm.mode === 'permanent' ? 'bg-rose-600 hover:bg-rose-700' : dm.mode === 'move' ? 'bg-emerald-600 hover:bg-emerald-700' : 'bg-blue-600 hover:bg-blue-700'}">
+                                ${dm.mode === 'permanent' ? `Delete Forever (${dm.totalCardCount})` : dm.mode === 'move' ? `Move & Delete Folder` : `Move to Recycle Bin`}
                             </button>
                         </div>
                     </div>
