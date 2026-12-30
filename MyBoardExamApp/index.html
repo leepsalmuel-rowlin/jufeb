@@ -13903,12 +13903,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             
             const newTerms = activeStudyTerms.filter(t => t.isNew);
             const dueTerms = activeStudyTerms.filter(t => !t.isNew && t.nextReviewDate <= todayStart);
-            const finishedToday = state.terms.filter(t => (t.lastReviewedDate || 0) >= todayStart);
+            const finishedToday = activeStudyTerms.filter(t => (t.lastReviewedDate || 0) >= todayStart);
             
-            // Separation of Finished today stats
-            const newFinishedToday = state.terms.filter(t => (t.graduatedDate || 0) >= todayStart);
+            // Separation of Finished today stats (dynamically scoped to All Sets OR the active folder + subfolders!)
+            const newFinishedToday = activeStudyTerms.filter(t => (t.graduatedDate || 0) >= todayStart);
             const totalFinishedToday = finishedToday.length;
-            const reviewFinishedToday = totalFinishedToday - newFinishedToday.length;
+            const reviewFinishedToday = Math.max(0, totalFinishedToday - newFinishedToday.length);
+            const activeStudyFolderObj = state.studyFolderId !== 'all' ? state.folders.find(f => f.id === state.studyFolderId) : null;
 
             const futureTerms = activeStudyTerms.filter(t => !t.isNew && t.nextReviewDate > todayStart && t.nextReviewDate <= todayStart + (state.lookAheadDays * MS_PER_DAY));
             const parkedTerms = activeStudyTerms.filter(t => t.parkingLot);
@@ -14149,9 +14150,15 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     ${childrenHtml}
                 </div>
 
-                <!-- Today's Study Summary Strip (Clean Light Pill) -->
+                <!-- Today's Study Summary Strip (Clean Light Pill — Scopes to All Sets or Active Folder!) -->
                 <div class="flex justify-center">
                     <div class="bg-white text-slate-700 px-3 py-2 rounded-2xl shadow-sm flex items-center text-xs md:text-sm font-bold border-2 border-slate-200 flex-wrap justify-center gap-3 md:gap-5">
+                        ${activeStudyFolderObj ? `
+                        <span class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-700 text-[11px] font-black max-w-[180px] truncate" title="Today's stats filtered to ${escapeHTML(activeStudyFolderObj.name)}">
+                            <i class="ph-fill ph-folder text-xs shrink-0"></i> ${escapeHTML(activeStudyFolderObj.name)}
+                        </span>
+                        <div class="hidden sm:block w-px h-5 bg-slate-200"></div>
+                        ` : ''}
                         <div class="flex items-center gap-1.5">
                             <i class="ph-fill ph-sparkle text-blue-500 text-base"></i> 
                             <span class="text-slate-500">New Done:</span> 
@@ -14166,8 +14173,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         <div class="hidden sm:block w-px h-5 bg-slate-200"></div>
                         <div class="flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-xl">
                             <i class="ph-fill ph-check-circle text-emerald-500 text-base"></i> 
-                            <span class="text-emerald-800">Today Total:</span> 
-                            <span class="text-emerald-700 font-black font-mono text-base tabular-nums">${totalFinishedToday}${state.isOwnerUnlocked ? ` <span class="text-xs text-emerald-500 font-bold">/ ${getTodayAdaptiveTarget()}</span>` : ''}</span>
+                            <span class="text-emerald-800">${activeStudyFolderObj ? 'Folder Total:' : 'Today Total:'}</span> 
+                            <span class="text-emerald-700 font-black font-mono text-base tabular-nums">${totalFinishedToday}${!activeStudyFolderObj && state.isOwnerUnlocked ? ` <span class="text-xs text-emerald-500 font-bold">/ ${getTodayAdaptiveTarget()}</span>` : ''}</span>
                         </div>
                     </div>
                 </div>
