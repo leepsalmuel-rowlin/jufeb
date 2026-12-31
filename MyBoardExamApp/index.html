@@ -473,6 +473,12 @@
             analyticsHeatmapType: 'total', // 'total' | 'new' | 'review'
             analyticsSelectedSlot: null, // Selected cell key for tap inspection on phone
             analyticsNewTriedBasis: '14d', // '7d' | '14d' | 'all' | 'active' (Rate basis for Feb 2027 total cards projection)
+            analyticsSnowballPredict: false, // Toggle ON to project New vs Review snowball to target date
+            analyticsSnowballTargetDate: '2027-02-01', // User-chosen prediction horizon date (YYYY-MM-DD)
+            analyticsSnowballTrendBasis: '14d', // '7d' | '14d' | 'all'
+            analyticsSnowballSundayRest: true, // Sunday 0 new cards in prediction
+            analyticsSnowballSmooth: false, // Daily vs 7-day rolling smooth
+            analyticsSnowballSelectedDate: null, // Tapped date key for inspection
             showBulk: false,
             bulkImportMode: 'sync', // 'sync' (Smart Sync Update + Keep Progress) | 'append' (Add New Only)
             bulkSyncPreview: null,
@@ -11154,6 +11160,52 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 renderApp();
             }
         };
+        window.toggleAnalyticsSnowballPredict = () => {
+            state.analyticsSnowballPredict = !state.analyticsSnowballPredict;
+            // Ensure target date is always at least tomorrow
+            const todayMs = getTodayStart();
+            const curTargetMs = parseLocalDateKeyMs(state.analyticsSnowballTargetDate);
+            if (!Number.isFinite(curTargetMs) || curTargetMs <= todayMs) {
+                state.analyticsSnowballTargetDate = getLocalDateKeyStr(todayMs + 30 * MS_PER_DAY);
+            }
+            renderApp();
+        };
+        window.setAnalyticsSnowballTargetDate = (dateStr) => {
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateStr || ''))) return;
+            const todayMs = getTodayStart();
+            const targetMs = parseLocalDateKeyMs(dateStr);
+            if (!Number.isFinite(targetMs)) return;
+            const minMs = todayMs + MS_PER_DAY;
+            const maxMs = todayMs + 180 * MS_PER_DAY;
+            const clampedMs = Math.max(minMs, Math.min(maxMs, targetMs));
+            state.analyticsSnowballTargetDate = getLocalDateKeyStr(clampedMs);
+            state.analyticsSnowballPredict = true;
+            renderApp();
+        };
+        window.setAnalyticsSnowballQuickDays = (daysOffset) => {
+            const todayMs = getTodayStart();
+            state.analyticsSnowballTargetDate = getLocalDateKeyStr(todayMs + Math.max(1, Math.min(180, Number(daysOffset) || 30)) * MS_PER_DAY);
+            state.analyticsSnowballPredict = true;
+            renderApp();
+        };
+        window.setAnalyticsSnowballTrendBasis = (basis) => {
+            if (['7d', '14d', 'all'].includes(basis)) {
+                state.analyticsSnowballTrendBasis = basis;
+                renderApp();
+            }
+        };
+        window.toggleAnalyticsSnowballSundayRest = () => {
+            state.analyticsSnowballSundayRest = !state.analyticsSnowballSundayRest;
+            renderApp();
+        };
+        window.toggleAnalyticsSnowballSmooth = (smooth) => {
+            state.analyticsSnowballSmooth = Boolean(smooth);
+            renderApp();
+        };
+        window.selectAnalyticsSnowballDate = (dk) => {
+            state.analyticsSnowballSelectedDate = (state.analyticsSnowballSelectedDate === dk) ? null : dk;
+            renderApp();
+        };
         window.setIntakeSize = (val) => { state.intakeSize = Number(val) || 20; saveLocalTelemetryOnly(true); renderApp(); };
         window.setReviewSize = (val) => { state.reviewSize = Math.max(0, Number(val) || 0); saveLocalTelemetryOnly(true); renderApp(); };
         window.setLookAheadDays = (val) => { state.lookAheadDays = Number(val); renderApp(); };
@@ -15420,6 +15472,521 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         }
 
         // --- STREAMING_CHUNK:Visual Analytics UI (Read-Only from Existing Data & Logs) ---
+        function computeSnowballTimeline(scopedTerms, folderScope = 'all') {
+            const todayStart = getTodayStart();
+            const todayKey = getLocalDateKeyStr(todayStart);
+            const isAllSets = !folderScope || folderScope === 'all';
+            const terms = Array.isArray(scopedTerms) ? scopedTerms : [];
+
+            // 1. Index exact New Tried per day from graduatedDate + fallback historical Reviews from lastReviewedDate
+            const gradByDate = {};
+            const revFallbackByDate = {};
+            let earliestMs = todayStart;
+
+            terms.forEach(t => {
+                if (!t || t.isErroneous) return;
+                let gKey = '';
+                const gTs = Number(t.graduatedDate) || 0;
+                if (!t.isNew && gTs > 0) {
+                    const gdt = new Date(gTs);
+                    gdt.setHours(0, 0, 0, 0);
+                    gKey = getLocalDateKeyStr(gdt.getTime());
+                    gradByDate[gKey] = (gradByDate[gKey] || 0) + 1;
+                    if (gdt.getTime() < earliestMs) earliestMs = gdt.getTime();
+                }
+                const rTs = Number(t.lastReviewedDate) || 0;
+                if (rTs > 0) {
+                    const rdt = new Date(rTs);
+                    rdt.setHours(0, 0, 0, 0);
+                    const rKey = getLocalDateKeyStr(rdt.getTime());
+                    if (!gKey || rKey !== gKey) {
+                        revFallbackByDate[rKey] = (revFallbackByDate[rKey] || 0) + 1;
+                    }
+                    if (rdt.getTime() < earliestMs) earliestMs = rdt.getTime();
+                }
+            });
+
+            // 2. Index exact daily activityLog totals & New/Review split (when All Sets)
+            const act = (state.activityLog && typeof state.activityLog === 'object') ? state.activityLog : {};
+            const actDaily = {};
+            let firstActDateKey = null;
+            if (isAllSets) {
+                Object.keys(act).sort().forEach(dk => {
+                    const hrs = act[dk] || {};
+                    let tot = 0, logNew = 0, logRev = 0;
+                    Object.values(hrs).forEach(b => {
+                        if (!b) return;
+                        tot += (Number(b.c) || 0) + (Number(b.w) || 0);
+                        logNew += (Number(b.nc) || 0) + (Number(b.nw) || 0);
+                        logRev += (Number(b.rc) || 0) + (Number(b.rw) || 0);
+                    });
+                    if (tot > 0 || logNew > 0 || logRev > 0) {
+                        actDaily[dk] = { tot, logNew, logRev };
+                        if (!firstActDateKey) firstActDateKey = dk;
+                        const ms = parseLocalDateKeyMs(dk);
+                        if (Number.isFinite(ms) && ms < earliestMs) earliestMs = ms;
+                    }
+                });
+            }
+
+            // Cap start span to at most 365 days before today to guard against corrupt timestamps
+            earliestMs = Math.max(todayStart - 365 * MS_PER_DAY, earliestMs);
+            const spanDays = Math.max(1, Math.round((todayStart - earliestMs) / MS_PER_DAY) + 1);
+
+            const actualDays = [];
+            let sumActualNew = 0, sumActualRev = 0;
+            let peakRevDay = null, peakNewDay = null;
+            let activeNewDays = 0, activeRevDays = 0;
+
+            for (let i = 0; i < spanDays; i++) {
+                const dayMs = earliestMs + i * MS_PER_DAY;
+                const dk = getLocalDateKeyStr(dayMs);
+                const dt = new Date(dayMs);
+                const shortLabel = dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+                const dowLabel = dt.toLocaleDateString('en-US', { weekday: 'short' });
+                const gCnt = gradByDate[dk] || 0;
+                const rFb = revFallbackByDate[dk] || 0;
+
+                let newTried = 0;
+                let reviewDone = 0;
+                let source = 'legacy';
+
+                if (isAllSets && actDaily[dk]) {
+                    const a = actDaily[dk];
+                    if ((a.logNew + a.logRev) > 0) {
+                        newTried = a.logNew;
+                        reviewDone = a.logRev;
+                        source = 'exact';
+                    } else {
+                        // Earlier activityLog day (total logged, before nc/nw split): exact New from graduatedDate, Review = remainder!
+                        newTried = gCnt;
+                        reviewDone = Math.max(0, a.tot - gCnt);
+                        source = 'split';
+                    }
+                } else {
+                    newTried = gCnt;
+                    reviewDone = rFb;
+                    source = isAllSets ? 'legacy' : 'folder';
+                }
+
+                sumActualNew += newTried;
+                sumActualRev += reviewDone;
+                if (newTried > 0) activeNewDays++;
+                if (reviewDone > 0) activeRevDays++;
+
+                const entry = {
+                    dateKey: dk,
+                    dayMs,
+                    shortLabel,
+                    dowLabel,
+                    isToday: dk === todayKey,
+                    isPredicted: false,
+                    newTried,
+                    reviewDone,
+                    total: newTried + reviewDone,
+                    source
+                };
+                actualDays.push(entry);
+                if (!peakRevDay || entry.reviewDone > peakRevDay.reviewDone) peakRevDay = entry;
+                if (!peakNewDay || entry.newTried > peakNewDay.newTried) peakNewDay = entry;
+            }
+
+            // 3. Compute detected trend New/day & Review/day across 7d, 14d, and Overall
+            const calcWindowAvg = (daysArr, field, winLen) => {
+                const slice = winLen > 0 ? daysArr.slice(-winLen) : daysArr;
+                if (slice.length === 0) return 0;
+                return slice.reduce((s, d) => s + (d[field] || 0), 0) / slice.length;
+            };
+            const avg7New = calcWindowAvg(actualDays, 'newTried', 7);
+            const avg14New = calcWindowAvg(actualDays, 'newTried', 14);
+            const avgAllNew = calcWindowAvg(actualDays, 'newTried', 0);
+
+            const revTrackedDays = firstActDateKey
+                ? actualDays.filter(d => d.dateKey >= firstActDateKey)
+                : actualDays;
+            const avg14Rev = calcWindowAvg(revTrackedDays, 'reviewDone', 14);
+            const avgAllRev = calcWindowAvg(revTrackedDays, 'reviewDone', 0);
+
+            const trendBasis = ['7d', '14d', 'all'].includes(state.analyticsSnowballTrendBasis) ? state.analyticsSnowballTrendBasis : '14d';
+            const rawTrendNew = trendBasis === '7d' ? avg7New : trendBasis === 'all' ? avgAllNew : avg14New;
+            const sundayRest = Boolean(state.analyticsSnowballSundayRest);
+            // If Sunday Rest is ON, scale weekday pace slightly (7/6) when converting calendar avg so weekly new intake matches user's real trend!
+            const effectiveDailyNewTrend = sundayRest
+                ? Math.round(rawTrendNew * (7 / 6) * 10) / 10
+                : Math.round(rawTrendNew * 10) / 10;
+
+            // 4. Optional Prediction Series (Tomorrow -> Target Date using REAL Markov SRS Promotion Rates!)
+            const predictEnabled = Boolean(state.analyticsSnowballPredict);
+            const defaultTargetKey = getLocalDateKeyStr(todayStart + 30 * MS_PER_DAY);
+            let targetDateKey = /^\d{4}-\d{2}-\d{2}$/.test(String(state.analyticsSnowballTargetDate || ''))
+                ? state.analyticsSnowballTargetDate
+                : defaultTargetKey;
+            const targetMsRaw = parseLocalDateKeyMs(targetDateKey);
+            if (!Number.isFinite(targetMsRaw) || targetMsRaw <= todayStart) {
+                targetDateKey = defaultTargetKey;
+            }
+            const clampedTargetMs = Math.min(todayStart + 180 * MS_PER_DAY, Math.max(todayStart + MS_PER_DAY, parseLocalDateKeyMs(targetDateKey)));
+            targetDateKey = getLocalDateKeyStr(clampedTargetMs);
+
+            const predictedDays = [];
+            let predPeakRevDay = null;
+            let actualRatesMeta = null;
+
+            if (predictEnabled) {
+                const tomorrowKey = getLocalDateKeyStr(todayStart + MS_PER_DAY);
+                const fc = computeFeb14CalendarForecast({
+                    targetDate: targetDateKey,
+                    folderId: folderScope || 'all',
+                    newPerDay: Math.max(0, Math.min(600, effectiveDailyNewTrend)),
+                    newStartDate: tomorrowKey,
+                    newEndDate: targetDateKey,
+                    sundayRest,
+                    useCustomRates: false
+                });
+                actualRatesMeta = fc.actualRates;
+
+                // Skip d=0 (Today — already in actualDays), append d=1..end
+                fc.days.slice(1).forEach(fd => {
+                    const dt = new Date(fd.dayMs);
+                    const pEntry = {
+                        dateKey: fd.dateKey,
+                        dayMs: fd.dayMs,
+                        shortLabel: dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+                        dowLabel: dt.toLocaleDateString('en-US', { weekday: 'short' }),
+                        isToday: false,
+                        isPredicted: true,
+                        newTried: Math.round(fd.newToday),
+                        reviewDone: Math.round(fd.totalReview),
+                        baseReview: fd.baseReview,
+                        fromNewReview: fd.fromNewReview,
+                        total: Math.round(fd.newToday) + Math.round(fd.totalReview),
+                        estMinutes: fd.estMinutes,
+                        source: 'predicted'
+                    };
+                    predictedDays.push(pEntry);
+                    if (!predPeakRevDay || pEntry.reviewDone > predPeakRevDay.reviewDone) predPeakRevDay = pEntry;
+                });
+            }
+
+            const combined = [...actualDays, ...predictedDays];
+
+            // Compute 7-day rolling smooth across combined timeline
+            for (let i = 0; i < combined.length; i++) {
+                const winStart = Math.max(0, i - 6);
+                let sN = 0, sR = 0, cnt = 0;
+                for (let j = winStart; j <= i; j++) {
+                    sN += combined[j].newTried;
+                    sR += combined[j].reviewDone;
+                    cnt++;
+                }
+                combined[i].smoothNew = Math.round((sN / cnt) * 10) / 10;
+                combined[i].smoothRev = Math.round((sR / cnt) * 10) / 10;
+            }
+
+            return {
+                isAllSets,
+                firstDateKey: actualDays[0]?.dateKey || todayKey,
+                firstActDateKey,
+                todayKey,
+                todayIdx: actualDays.length - 1,
+                targetDateKey,
+                predictEnabled,
+                trendBasis,
+                rawTrendNew,
+                effectiveDailyNewTrend,
+                sundayRest,
+                actualDays,
+                predictedDays,
+                combined,
+                sumActualNew,
+                sumActualRev,
+                avg7New,
+                avg14New,
+                avgAllNew,
+                avg14Rev,
+                avgAllRev,
+                peakRevDay,
+                peakNewDay,
+                predPeakRevDay,
+                predEndDay: predictedDays[predictedDays.length - 1] || null,
+                actualRatesMeta
+            };
+        }
+
+        function renderSnowballTrendCard(scopedTerms, folderScope = 'all') {
+            const sb = computeSnowballTimeline(scopedTerms, folderScope);
+            const useSmooth = Boolean(state.analyticsSnowballSmooth);
+            const pts = sb.combined;
+            const n = Math.max(1, pts.length);
+
+            const valNew = (p) => useSmooth ? p.smoothNew : p.newTried;
+            const valRev = (p) => useSmooth ? p.smoothRev : p.reviewDone;
+
+            const rawMax = Math.max(10, ...pts.map(p => Math.max(valNew(p), valRev(p))));
+            // Round maxY up cleanly to a nice step (10, 25, 50, 100)
+            const niceStep = rawMax <= 50 ? 10 : rawMax <= 200 ? 25 : rawMax <= 500 ? 50 : 100;
+            const maxY = Math.ceil(rawMax / niceStep) * niceStep;
+
+            const W = 820, H = 268;
+            const padL = 46, padR = 18, padT = 22, padB = 34;
+            const plotW = W - padL - padR;
+            const plotH = H - padT - padB;
+
+            const xAt = (idx) => n <= 1 ? padL + plotW / 2 : padL + (idx / (n - 1)) * plotW;
+            const yAt = (v) => padT + plotH - (Math.max(0, Math.min(maxY, v)) / maxY) * plotH;
+            const baseY = padT + plotH;
+
+            // Build Actual paths (0 .. todayIdx) and Predicted paths (todayIdx .. n-1, seamlessly joined at Today!)
+            const buildLineAndArea = (startIdx, endIdx, getter) => {
+                if (endIdx < startIdx) return { line: '', area: '' };
+                const coords = [];
+                for (let i = startIdx; i <= endIdx; i++) {
+                    coords.push(`${xAt(i).toFixed(1)},${yAt(getter(pts[i])).toFixed(1)}`);
+                }
+                if (coords.length === 1) {
+                    const [cx, cy] = coords[0].split(',');
+                    return { line: `M ${cx},${cy} L ${cx},${cy}`, area: '' };
+                }
+                const firstX = xAt(startIdx).toFixed(1);
+                const lastX = xAt(endIdx).toFixed(1);
+                const line = `M ${coords[0]} L ${coords.slice(1).join(' L ')}`;
+                const area = `M ${coords[0]} L ${coords.slice(1).join(' L ')} L ${lastX},${baseY.toFixed(1)} L ${firstX},${baseY.toFixed(1)} Z`;
+                return { line, area };
+            };
+
+            const actRevPath = buildLineAndArea(0, sb.todayIdx, valRev);
+            const actNewPath = buildLineAndArea(0, sb.todayIdx, valNew);
+            const predRevPath = sb.predictEnabled && sb.predictedDays.length > 0 ? buildLineAndArea(sb.todayIdx, n - 1, valRev) : null;
+            const predNewPath = sb.predictEnabled && sb.predictedDays.length > 0 ? buildLineAndArea(sb.todayIdx, n - 1, valNew) : null;
+
+            const yTicks = [0, 0.25, 0.5, 0.75, 1].map(f => ({
+                y: yAt(maxY * f),
+                label: Math.round(maxY * f).toLocaleString()
+            }));
+
+            // X-axis date ticks (evenly spaced + guaranteed First, Today, Last without overlap)
+            const xLabels = [];
+            const tryPushX = (idx, text, accent = false) => {
+                if (idx < 0 || idx >= n) return;
+                const x = xAt(idx);
+                if (xLabels.some(l => Math.abs(l.x - x) < 58)) return;
+                xLabels.push({ x, text, accent });
+            };
+            tryPushX(0, pts[0]?.shortLabel || '');
+            tryPushX(n - 1, pts[n - 1]?.isToday ? 'Today' : (pts[n - 1]?.shortLabel || ''), pts[n - 1]?.isToday);
+            if (sb.predictEnabled && sb.todayIdx > 0 && sb.todayIdx < n - 1) {
+                tryPushX(sb.todayIdx, 'Today', true);
+            }
+            const targetTickCount = 7;
+            const stepIdx = Math.max(1, Math.floor((n - 1) / targetTickCount));
+            for (let i = stepIdx; i < n - 1; i += stepIdx) {
+                tryPushX(i, pts[i].shortLabel, false);
+            }
+            xLabels.sort((a, b) => a.x - b.x);
+
+            const todayX = xAt(sb.todayIdx);
+            const selIdx = state.analyticsSnowballSelectedDate
+                ? pts.findIndex(p => p.dateKey === state.analyticsSnowballSelectedDate)
+                : -1;
+            const selPt = selIdx >= 0 ? pts[selIdx] : null;
+
+            // Interactive vertical hit-strips (hover tooltip + 1-tap date inspector!)
+            const colW = n > 1 ? Math.max(4, plotW / (n - 1)) : plotW;
+            const hitStripsSvg = pts.map((p, idx) => {
+                const cx = xAt(idx);
+                const rx = Math.max(padL, cx - colW / 2);
+                const rw = Math.min(padL + plotW - rx, colW);
+                const tag = p.isPredicted ? '🔮 Predicted' : (p.isToday ? 'Today' : 'Actual');
+                const tip = `${p.dowLabel}, ${p.shortLabel} (${tag})\n✨ New Tried: ${p.newTried}\n🔁 Review: ${p.reviewDone}\n📊 Total: ${p.total}`;
+                return `<rect x="${rx.toFixed(1)}" y="${padT}" width="${Math.max(2, rw).toFixed(1)}" height="${plotH}" fill="transparent" class="cursor-pointer" onclick="window.selectAnalyticsSnowballDate('${p.dateKey}')"><title>${tip}</title></rect>`;
+            }).join('');
+
+            const minPickDate = getLocalDateKeyStr(getTodayStart() + MS_PER_DAY);
+            const maxPickDate = getLocalDateKeyStr(getTodayStart() + 180 * MS_PER_DAY);
+            const todayEndRatio = sb.avg14New > 0 ? (sb.avg14Rev / sb.avg14New).toFixed(1) : null;
+
+            return `
+            <div class="bg-white p-5 md:p-6 rounded-3xl border border-slate-200 shadow-sm space-y-4">
+                <!-- Header + Prediction & Smooth Toggles -->
+                <div class="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
+                    <div>
+                        <h2 class="text-base md:text-lg font-extrabold text-slate-800 flex items-center gap-2 flex-wrap">
+                            <i class="ph-fill ph-waves text-blue-600 text-xl"></i>
+                            <span>New Tried vs. Review Snowball Graph</span>
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-blue-50 text-blue-700 border border-blue-200">From Day 1 (${escapeHTML(pts[0]?.shortLabel || '')})</span>
+                        </h2>
+                        <p class="text-xs text-slate-500 mt-0.5">
+                            Overlapping daily count ng <b>New Cards Tried</b> (hindi bulk-added) at <b>Reviews Done</b> bawat araw — kita agad paano nag-snowball ang reviews mo!
+                        </p>
+                    </div>
+                    <div class="flex items-center gap-2 flex-wrap">
+                        <!-- Daily vs 7d Smooth Toggle -->
+                        <div class="inline-flex items-center bg-slate-100 p-1 rounded-xl border border-slate-200/70 text-[11px] font-extrabold">
+                            <button type="button" onclick="window.toggleAnalyticsSnowballSmooth(false)" class="px-2.5 py-1 rounded-lg transition-all ${!useSmooth ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}">Daily</button>
+                            <button type="button" onclick="window.toggleAnalyticsSnowballSmooth(true)" class="px-2.5 py-1 rounded-lg transition-all ${useSmooth ? 'bg-white text-indigo-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="7-day rolling average for a smooth snowball curve">7d Smooth</button>
+                        </div>
+                        <!-- Prediction Toggle Pill -->
+                        <button type="button" onclick="window.toggleAnalyticsSnowballPredict()" class="px-3.5 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 border transition-all active:scale-95 ${sb.predictEnabled ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'}">
+                            <i class="ph-fill ph-crystal-ball text-sm"></i>
+                            <span>${sb.predictEnabled ? 'Prediction: ON' : '🔮 Show Prediction'}</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Collapsible Prediction Controls (Visible when Prediction Toggle is ON!) -->
+                ${sb.predictEnabled ? `
+                <div class="p-3.5 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-2.5 fade-in">
+                    <div class="flex flex-wrap items-center justify-between gap-2.5">
+                        <div class="flex flex-wrap items-center gap-2">
+                            <label class="text-[11px] font-black text-indigo-900 uppercase tracking-wider flex items-center gap-1.5">
+                                <i class="ph-bold ph-calendar-blank text-indigo-600"></i> Predict Until:
+                                <input type="date" value="${sb.targetDateKey}" min="${minPickDate}" max="${maxPickDate}" onchange="window.setAnalyticsSnowballTargetDate(this.value)" class="px-2.5 py-1 rounded-lg bg-white border border-indigo-300 text-xs font-black text-slate-800 outline-none focus:ring-2 focus:ring-indigo-400 cursor-pointer" />
+                            </label>
+                            <div class="flex items-center gap-1 text-[10px] font-extrabold">
+                                <button type="button" onclick="window.setAnalyticsSnowballQuickDays(14)" class="px-2 py-1 rounded-lg bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition-colors">+14d</button>
+                                <button type="button" onclick="window.setAnalyticsSnowballQuickDays(30)" class="px-2 py-1 rounded-lg bg-white hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition-colors">+30d</button>
+                                <button type="button" onclick="window.setAnalyticsSnowballTargetDate('2027-02-01')" class="px-2 py-1 rounded-lg ${sb.targetDateKey === '2027-02-01' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white hover:bg-indigo-100 text-indigo-700 border-indigo-200'} border transition-colors">Feb 1</button>
+                                <button type="button" onclick="window.setAnalyticsSnowballTargetDate('2027-02-14')" class="px-2 py-1 rounded-lg ${sb.targetDateKey === '2027-02-14' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white hover:bg-indigo-100 text-indigo-700 border-indigo-200'} border transition-colors">Feb 14</button>
+                            </div>
+                        </div>
+
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <div class="inline-flex items-center bg-white p-0.5 rounded-lg border border-indigo-200 text-[10px] font-extrabold">
+                                ${[
+                                    { id: '7d', label: '7d Trend' },
+                                    { id: '14d', label: '14d Trend' },
+                                    { id: 'all', label: 'Overall' }
+                                ].map(b => `
+                                    <button type="button" onclick="window.setAnalyticsSnowballTrendBasis('${b.id}')" class="px-2 py-1 rounded-md transition-all ${sb.trendBasis === b.id ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:text-indigo-700'}">${b.label}</button>
+                                `).join('')}
+                            </div>
+                            <button type="button" onclick="window.toggleAnalyticsSnowballSundayRest()" class="px-2.5 py-1 rounded-lg text-[10px] font-extrabold border transition-colors ${sb.sundayRest ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'}" title="0 new cards on Sundays in forecast">
+                                ⛪ Sun Rest: ${sb.sundayRest ? 'ON' : 'OFF'}
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-indigo-900 pt-1.5 border-t border-indigo-200/70">
+                        <span>
+                            📈 Detected Trend (${sb.trendBasis === '7d' ? '7d' : sb.trendBasis === 'all' ? 'Overall' : '14d'}):
+                            <b>~${sb.rawTrendNew.toFixed(1)} New/day</b>${sb.sundayRest ? ` (<b>${sb.effectiveDailyNewTrend.toFixed(0)}/study-day</b> Mon–Sat)` : ''}
+                            • Actual Review Pass Rate: <b>${sb.actualRatesMeta ? Math.round(sb.actualRatesMeta.overallRevAcc * 100) : 72}%</b>
+                            • New→Perfect L4: <b>${sb.actualRatesMeta ? Math.round(sb.actualRatesMeta.newPerfectRate * 100) : 28}%</b>
+                        </span>
+                        ${sb.predEndDay ? `
+                        <span class="px-2.5 py-0.5 rounded-full bg-white border border-indigo-200 text-indigo-800 font-black font-mono text-[10px]">
+                            On ${escapeHTML(sb.predEndDay.shortLabel)}: ~${sb.predEndDay.newTried} New + ~${sb.predEndDay.reviewDone} Rev = ~${sb.predEndDay.total}/day
+                        </span>
+                        ` : ''}
+                    </div>
+                </div>
+                ` : ''}
+
+                <!-- 4 Compact Snowball KPI Strip -->
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs">
+                    <div class="p-3 rounded-2xl bg-blue-50/80 border border-blue-200/80">
+                        <span class="text-[10px] font-black uppercase tracking-wider text-blue-700 block">✨ New Tried (Actual)</span>
+                        <div class="text-lg font-black font-mono text-blue-900 mt-0.5">${sb.sumActualNew.toLocaleString()} <span class="text-[11px] font-bold text-blue-600">(${sb.avg14New.toFixed(1)}/d 14d)</span></div>
+                    </div>
+                    <div class="p-3 rounded-2xl bg-amber-50/85 border border-amber-200">
+                        <span class="text-[10px] font-black uppercase tracking-wider text-amber-800 block">🔁 Reviews Done (Actual)</span>
+                        <div class="text-lg font-black font-mono text-amber-900 mt-0.5">${sb.sumActualRev.toLocaleString()} <span class="text-[11px] font-bold text-amber-700">(${sb.avg14Rev.toFixed(1)}/d 14d)</span></div>
+                    </div>
+                    <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                        <span class="text-[10px] font-black uppercase tracking-wider text-slate-500 block">🏔️ Peak Review Day</span>
+                        <div class="text-lg font-black font-mono text-slate-900 mt-0.5">${sb.peakRevDay ? sb.peakRevDay.reviewDone.toLocaleString() : 0} <span class="text-[11px] font-bold text-slate-500">${sb.peakRevDay && sb.peakRevDay.reviewDone > 0 ? `(${escapeHTML(sb.peakRevDay.shortLabel)})` : ''}</span></div>
+                    </div>
+                    <div class="p-3 rounded-2xl ${sb.predictEnabled ? 'bg-indigo-50 border border-indigo-200' : 'bg-emerald-50/80 border border-emerald-200/80'}">
+                        <span class="text-[10px] font-black uppercase tracking-wider ${sb.predictEnabled ? 'text-indigo-700' : 'text-emerald-700'} block">${sb.predictEnabled ? '🔮 Predicted Peak Rev' : '❄️ Snowball Ratio (14d)'}</span>
+                        <div class="text-lg font-black font-mono ${sb.predictEnabled ? 'text-indigo-900' : 'text-emerald-900'} mt-0.5">
+                            ${sb.predictEnabled
+                                ? `${sb.predPeakRevDay ? sb.predPeakRevDay.reviewDone.toLocaleString() : 0} <span class="text-[11px] font-bold text-indigo-600">${sb.predPeakRevDay ? `(${escapeHTML(sb.predPeakRevDay.shortLabel)})` : ''}</span>`
+                                : `${todayEndRatio ? `${todayEndRatio}×` : '—'} <span class="text-[11px] font-bold text-emerald-700">Rev per New</span>`}
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Overlapping SVG Area + Line Chart (X = Date, Y = Count) -->
+                <div class="w-full overflow-x-auto">
+                    <svg viewBox="0 0 ${W} ${H}" class="w-full min-w-[540px] h-auto select-none">
+                        <!-- Predicted Future Zone Tint -->
+                        ${sb.predictEnabled && sb.predictedDays.length > 0 ? `
+                        <rect x="${todayX.toFixed(1)}" y="${padT}" width="${Math.max(0, padL + plotW - todayX).toFixed(1)}" height="${plotH}" fill="#6366f1" opacity="0.06" rx="4" />
+                        ` : ''}
+
+                        <!-- Horizontal Gridlines + Y-axis labels -->
+                        ${yTicks.map(tk => `
+                            <line x1="${padL}" y1="${tk.y.toFixed(1)}" x2="${W - padR}" y2="${tk.y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1" stroke-dasharray="${tk.label === '0' ? '' : '3 3'}" />
+                            <text x="${padL - 8}" y="${(tk.y + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-weight="700" fill="#64748b">${tk.label}</text>
+                        `).join('')}
+
+                        <!-- Overlapping Translucent Area Fills (Review Amber + New Blue) -->
+                        ${actRevPath.area ? `<path d="${actRevPath.area}" fill="#f59e0b" opacity="0.18" />` : ''}
+                        ${actNewPath.area ? `<path d="${actNewPath.area}" fill="#3b82f6" opacity="0.24" />` : ''}
+                        ${predRevPath && predRevPath.area ? `<path d="${predRevPath.area}" fill="#f59e0b" opacity="0.09" />` : ''}
+                        ${predNewPath && predNewPath.area ? `<path d="${predNewPath.area}" fill="#3b82f6" opacity="0.11" />` : ''}
+
+                        <!-- Actual Solid Curves -->
+                        ${actRevPath.line ? `<path d="${actRevPath.line}" fill="none" stroke="#f59e0b" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" />` : ''}
+                        ${actNewPath.line ? `<path d="${actNewPath.line}" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" />` : ''}
+
+                        <!-- Predicted Dashed Curves -->
+                        ${predRevPath && predRevPath.line ? `<path d="${predRevPath.line}" fill="none" stroke="#f59e0b" stroke-width="2.3" stroke-dasharray="6 4" stroke-linejoin="round" stroke-linecap="round" />` : ''}
+                        ${predNewPath && predNewPath.line ? `<path d="${predNewPath.line}" fill="none" stroke="#3b82f6" stroke-width="2.3" stroke-dasharray="6 4" stroke-linejoin="round" stroke-linecap="round" />` : ''}
+
+                        <!-- Vertical TODAY Divider (when Prediction is ON) -->
+                        ${sb.predictEnabled && sb.predictedDays.length > 0 ? `
+                            <line x1="${todayX.toFixed(1)}" y1="${padT}" x2="${todayX.toFixed(1)}" y2="${baseY}" stroke="#6366f1" stroke-width="1.5" stroke-dasharray="4 3" />
+                            <rect x="${(todayX - 22).toFixed(1)}" y="${padT - 15}" width="44" height="14" rx="5" fill="#4f46e5" />
+                            <text x="${todayX.toFixed(1)}" y="${padT - 5}" text-anchor="middle" font-size="8.5" font-weight="900" fill="#ffffff">TODAY</text>
+                        ` : ''}
+
+                        <!-- Selected Date Crosshair & Dots -->
+                        ${selPt ? `
+                            <line x1="${xAt(selIdx).toFixed(1)}" y1="${padT}" x2="${xAt(selIdx).toFixed(1)}" y2="${baseY}" stroke="#0f172a" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.55" />
+                            <circle cx="${xAt(selIdx).toFixed(1)}" cy="${yAt(valRev(selPt)).toFixed(1)}" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="2" />
+                            <circle cx="${xAt(selIdx).toFixed(1)}" cy="${yAt(valNew(selPt)).toFixed(1)}" r="5" fill="#3b82f6" stroke="#ffffff" stroke-width="2" />
+                        ` : `
+                            <circle cx="${todayX.toFixed(1)}" cy="${yAt(valRev(pts[sb.todayIdx])).toFixed(1)}" r="4" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5" />
+                            <circle cx="${todayX.toFixed(1)}" cy="${yAt(valNew(pts[sb.todayIdx])).toFixed(1)}" r="4" fill="#3b82f6" stroke="#ffffff" stroke-width="1.5" />
+                        `}
+
+                        <!-- X-axis Date Labels -->
+                        ${xLabels.map(xl => `
+                            <text x="${xl.x.toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="9.5" font-weight="${xl.accent ? '900' : '700'}" fill="${xl.accent ? '#4f46e5' : '#64748b'}">${escapeHTML(xl.text)}</text>
+                        `).join('')}
+
+                        <!-- Interactive Tap/Hover Columns -->
+                        ${hitStripsSvg}
+                    </svg>
+                </div>
+
+                <!-- Legend + Interactive Selected Date Inspector -->
+                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2.5 border-t border-slate-100 text-xs">
+                    <div class="flex flex-wrap items-center gap-3.5 font-bold text-slate-600">
+                        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-blue-500 inline-block"></span> New Tried${useSmooth ? ' (7d avg)' : ''}</span>
+                        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-amber-500 inline-block"></span> Review Done${useSmooth ? ' (7d avg)' : ''}</span>
+                        ${sb.predictEnabled ? `<span class="flex items-center gap-1.5 text-indigo-700"><span class="w-4 h-0.5 border-t-2 border-dashed border-indigo-600 inline-block"></span> Predicted Snowball</span>` : ''}
+                    </div>
+                    <div class="text-slate-600 font-semibold">
+                        ${selPt ? `
+                            <span class="inline-flex items-center flex-wrap gap-1.5 px-2.5 py-1 rounded-xl ${selPt.isPredicted ? 'bg-indigo-50 border border-indigo-200 text-indigo-900' : 'bg-slate-50 border border-slate-200 text-slate-800'} text-[11px] font-bold">
+                                <span>${selPt.isPredicted ? '🔮' : '📅'} <b>${escapeHTML(selPt.dowLabel)}, ${escapeHTML(selPt.shortLabel)}</b></span>
+                                <span>•</span>
+                                <span class="text-blue-600 font-black">✨ ${selPt.newTried} New</span>
+                                <span>•</span>
+                                <span class="text-amber-600 font-black">🔁 ${selPt.reviewDone} Rev</span>
+                                <span>•</span>
+                                <span>Total: <b>${selPt.total}</b></span>
+                                ${selPt.isPredicted ? `<span class="text-[10px] text-indigo-600">(Base ${selPt.baseReview} + New-Snowball ${selPt.fromNewReview})</span>` : ''}
+                            </span>
+                        ` : `<span class="text-[11px] text-slate-400"><i class="ph-bold ph-hand-tap mr-1"></i>Tap or hover any date on the graph to inspect exact New &amp; Review counts.${sb.isAllSets && sb.firstActDateKey && sb.firstDateKey < sb.firstActDateKey ? ` (Full daily Review log started ${escapeHTML(new Date(parseLocalDateKeyMs(sb.firstActDateKey)).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }))}.)` : ''}</span>`}
+                    </div>
+                </div>
+            </div>
+            `;
+        }
+
         function renderAnalytics() {
             const todayStart = getTodayStart();
             const getDescendantIds = (rootId) => {
@@ -17094,6 +17661,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         <p class="text-[11px] font-semibold text-slate-500 mt-1">Hard cards • ${parkedCount} parked • ${erroneousCount} erroneous</p>
                     </div>
                 </div>
+
+                <!-- Daily New Tried vs. Review Snowball Graph (Day 1 -> Today + Optional Prediction!) -->
+                ${renderSnowballTrendCard(scopedTerms, state.analyticsFolderId)}
 
                 <!-- Main Charts Row: Growth Curve + Mastery Donut -->
                 <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
