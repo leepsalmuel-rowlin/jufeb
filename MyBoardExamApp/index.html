@@ -15529,6 +15529,38 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 });
             }
 
+            // 2b. Build daily level snapshots from state.history (All Sets or Folder + descendants) to reconstruct pre-activityLog reviews!
+            const histObj = (state.history && typeof state.history === 'object') ? state.history : {};
+            const dailyHistSnap = {};
+            if (isAllSets) {
+                const hAll = histObj.all || {};
+                Object.keys(hAll).forEach(dk => {
+                    if (hAll[dk]) dailyHistSnap[dk] = hAll[dk];
+                });
+            } else {
+                const descIds = getFolderDescendantIds(folderScope);
+                descIds.forEach(fid => {
+                    const hf = histObj[fid];
+                    if (!hf || typeof hf !== 'object') return;
+                    Object.keys(hf).forEach(dk => {
+                        const s = hf[dk];
+                        if (!s) return;
+                        if (!dailyHistSnap[dk]) dailyHistSnap[dk] = { new: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+                        dailyHistSnap[dk].new += Number(s.new) || 0;
+                        for (let lv = 1; lv <= 6; lv++) dailyHistSnap[dk][lv] += Number(s[lv]) || 0;
+                    });
+                });
+            }
+            Object.keys(dailyHistSnap).forEach(dk => {
+                const ms = parseLocalDateKeyMs(dk);
+                if (Number.isFinite(ms) && ms < earliestMs) earliestMs = ms;
+            });
+
+            // Empirical pass & new-perfect rates for level-flow mass-balance reconstruction on pre-activityLog days
+            const empRates = computeActualPromotionRates(terms);
+            const empPassRate = Math.max(0.55, Math.min(0.90, Number(empRates.overallRevAcc) || 0.75));
+            const empNewPerfRate = Math.max(0.05, Math.min(0.65, Number(empRates.newPerfectRate) || 0.28));
+
             // Cap start span to at most 365 days before today to guard against corrupt timestamps
             earliestMs = Math.max(todayStart - 365 * MS_PER_DAY, earliestMs);
             const spanDays = Math.max(1, Math.round((todayStart - earliestMs) / MS_PER_DAY) + 1);
@@ -15537,6 +15569,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             let sumActualNew = 0, sumActualRev = 0;
             let peakRevDay = null, peakNewDay = null;
             let activeNewDays = 0, activeRevDays = 0;
+            let prevHistSnap = null;
+            let hasReconstructedRev = false;
 
             for (let i = 0; i < spanDays; i++) {
                 const dayMs = earliestMs + i * MS_PER_DAY;
@@ -15546,6 +15580,32 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 const dowLabel = dt.toLocaleDateString('en-US', { weekday: 'short' });
                 const gCnt = gradByDate[dk] || 0;
                 const rFb = revFallbackByDate[dk] || 0;
+
+                // Level-flow mass-balance estimate from daily history snapshot (exact 0 on Day 1, climbs naturally as L1->L2->L3->L4 reviews happen!)
+                const curSnap = dailyHistSnap[dk] || null;
+                let histEstRev = 0;
+                if (curSnap && prevHistSnap) {
+                    const d6 = (Number(curSnap[6]) || 0) - (Number(prevHistSnap[6]) || 0);
+                    const d5 = (Number(curSnap[5]) || 0) - (Number(prevHistSnap[5]) || 0);
+                    const rawD4 = (Number(curSnap[4]) || 0) - (Number(prevHistSnap[4]) || 0);
+                    const d3 = (Number(curSnap[3]) || 0) - (Number(prevHistSnap[3]) || 0);
+                    const d2 = (Number(curSnap[2]) || 0) - (Number(prevHistSnap[2]) || 0);
+                    const prevL3 = Number(prevHistSnap[3]) || 0;
+                    const newPerf = prevL3 === 0
+                        ? Math.max(0, Math.min(gCnt, rawD4))
+                        : Math.max(0, Math.min(gCnt, Math.round(gCnt * empNewPerfRate)));
+                    const d4Rev = rawD4 - newPerf;
+
+                    const up56 = Math.max(0, d6);
+                    const up45 = Math.max(0, d5 + up56);
+                    const up34 = Math.max(0, d4Rev + up45);
+                    const up23 = Math.max(0, d3 + up34);
+                    const up12 = Math.max(0, d2 + up23);
+                    const minPassed = up56 + up45 + up34 + up23 + up12;
+                    const netDropsL2Plus = Math.max(0, -(d6 + d5 + d4Rev + d3 + d2));
+                    histEstRev = Math.round(Math.max(minPassed / empPassRate, minPassed + netDropsL2Plus));
+                }
+                if (curSnap) prevHistSnap = curSnap;
 
                 let newTried = 0;
                 let reviewDone = 0;
@@ -15558,15 +15618,28 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         reviewDone = a.logRev;
                         source = 'exact';
                     } else {
-                        // Earlier activityLog day (total logged, before nc/nw split): exact New from graduatedDate, Review = remainder!
                         newTried = gCnt;
-                        reviewDone = Math.max(0, a.tot - gCnt);
-                        source = 'split';
+                        const loggedRev = Math.max(0, a.tot - gCnt);
+                        // If activityLog was turned on mid-day on its very first day (partial log < level-history reviews), recover full day from history!
+                        if (dk === firstActDateKey && histEstRev > loggedRev + 20) {
+                            reviewDone = histEstRev;
+                            source = 'history_est';
+                            hasReconstructedRev = true;
+                        } else {
+                            reviewDone = loggedRev;
+                            source = 'split';
+                        }
                     }
                 } else {
                     newTried = gCnt;
-                    reviewDone = rFb;
-                    source = isAllSets ? 'legacy' : 'folder';
+                    if (histEstRev > 0) {
+                        reviewDone = histEstRev;
+                        source = 'history_est';
+                        hasReconstructedRev = true;
+                    } else {
+                        reviewDone = rFb;
+                        source = isAllSets ? 'legacy' : 'folder';
+                    }
                 }
 
                 sumActualNew += newTried;
@@ -15581,6 +15654,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     dowLabel,
                     isToday: dk === todayKey,
                     isPredicted: false,
+                    isReconstructedRev: source === 'history_est',
                     newTried,
                     reviewDone,
                     total: newTried + reviewDone,
@@ -15590,6 +15664,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 if (!peakRevDay || entry.reviewDone > peakRevDay.reviewDone) peakRevDay = entry;
                 if (!peakNewDay || entry.newTried > peakNewDay.newTried) peakNewDay = entry;
             }
+
+            const firstExactRevIdx = actualDays.findIndex(d => d.source === 'exact' || d.source === 'split');
 
             // 3. Compute detected trend New/day & Review/day across 7d, 14d, and Overall
             const calcWindowAvg = (daysArr, field, winLen) => {
@@ -15687,6 +15763,8 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 isAllSets,
                 firstDateKey: actualDays[0]?.dateKey || todayKey,
                 firstActDateKey,
+                firstExactRevIdx,
+                hasReconstructedRev,
                 todayKey,
                 todayIdx: actualDays.length - 1,
                 targetDateKey,
@@ -15754,7 +15832,11 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 return { line, area };
             };
 
-            const actRevPath = buildLineAndArea(0, sb.todayIdx, valRev);
+            const hasSplitEarlyRev = sb.hasReconstructedRev && sb.firstExactRevIdx > 0;
+            const earlyRevPath = hasSplitEarlyRev ? buildLineAndArea(0, sb.firstExactRevIdx, valRev) : null;
+            const actRevPath = hasSplitEarlyRev
+                ? buildLineAndArea(sb.firstExactRevIdx, sb.todayIdx, valRev)
+                : buildLineAndArea(0, sb.todayIdx, valRev);
             const actNewPath = buildLineAndArea(0, sb.todayIdx, valNew);
             const predRevPath = sb.predictEnabled && sb.predictedDays.length > 0 ? buildLineAndArea(sb.todayIdx, n - 1, valRev) : null;
             const predNewPath = sb.predictEnabled && sb.predictedDays.length > 0 ? buildLineAndArea(sb.todayIdx, n - 1, valNew) : null;
@@ -15796,8 +15878,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                 const cx = xAt(idx);
                 const rx = Math.max(padL, cx - colW / 2);
                 const rw = Math.min(padL + plotW - rx, colW);
-                const tag = p.isPredicted ? '🔮 Predicted' : (p.isToday ? 'Today' : 'Actual');
-                const tip = `${p.dowLabel}, ${p.shortLabel} (${tag})\n✨ New Tried: ${p.newTried}\n🔁 Review: ${p.reviewDone}\n📊 Total: ${p.total}`;
+                const tag = p.isPredicted ? '🔮 Predicted' : (p.isToday ? 'Today' : (p.isReconstructedRev ? 'Est. from Level History' : 'Actual'));
+                const revDisp = p.isReconstructedRev ? `~${p.reviewDone} (est. from level history)` : `${p.reviewDone}`;
+                const tip = `${p.dowLabel}, ${p.shortLabel} (${tag})\n✨ New Tried: ${p.newTried}\n🔁 Review: ${revDisp}\n📊 Total: ${p.total}`;
                 return `<rect x="${rx.toFixed(1)}" y="${padT}" width="${Math.max(2, rw).toFixed(1)}" height="${plotH}" fill="transparent" class="cursor-pointer" onclick="window.selectAnalyticsSnowballDate('${p.dateKey}')"><title>${tip}</title></rect>`;
             }).join('');
 
@@ -15921,12 +16004,14 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                         `).join('')}
 
                         <!-- Overlapping Translucent Area Fills (Review Amber + New Blue) -->
+                        ${earlyRevPath && earlyRevPath.area ? `<path d="${earlyRevPath.area}" fill="#f59e0b" opacity="0.11" />` : ''}
                         ${actRevPath.area ? `<path d="${actRevPath.area}" fill="#f59e0b" opacity="0.18" />` : ''}
                         ${actNewPath.area ? `<path d="${actNewPath.area}" fill="#3b82f6" opacity="0.24" />` : ''}
                         ${predRevPath && predRevPath.area ? `<path d="${predRevPath.area}" fill="#f59e0b" opacity="0.09" />` : ''}
                         ${predNewPath && predNewPath.area ? `<path d="${predNewPath.area}" fill="#3b82f6" opacity="0.11" />` : ''}
 
-                        <!-- Actual Solid Curves -->
+                        <!-- Actual Solid Curves (+ Dotted Reconstructed Early Reviews before activityLog started) -->
+                        ${earlyRevPath && earlyRevPath.line ? `<path d="${earlyRevPath.line}" fill="none" stroke="#f59e0b" stroke-width="2.1" stroke-dasharray="3 3" opacity="0.85" stroke-linejoin="round" stroke-linecap="round" />` : ''}
                         ${actRevPath.line ? `<path d="${actRevPath.line}" fill="none" stroke="#f59e0b" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" />` : ''}
                         ${actNewPath.line ? `<path d="${actNewPath.line}" fill="none" stroke="#3b82f6" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" />` : ''}
 
@@ -15966,6 +16051,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     <div class="flex flex-wrap items-center gap-3.5 font-bold text-slate-600">
                         <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-blue-500 inline-block"></span> New Tried${useSmooth ? ' (7d avg)' : ''}</span>
                         <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full bg-amber-500 inline-block"></span> Review Done${useSmooth ? ' (7d avg)' : ''}</span>
+                        ${hasSplitEarlyRev ? `<span class="flex items-center gap-1.5 text-amber-700" title="Estimated from your saved daily level snapshots before exact per-hour logging started"><span class="w-4 h-0.5 border-t-2 border-dotted border-amber-500 inline-block"></span> Est. Review (Level History)</span>` : ''}
                         ${sb.predictEnabled ? `<span class="flex items-center gap-1.5 text-indigo-700"><span class="w-4 h-0.5 border-t-2 border-dashed border-indigo-600 inline-block"></span> Predicted Snowball</span>` : ''}
                     </div>
                     <div class="text-slate-600 font-semibold">
@@ -15975,12 +16061,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 <span>•</span>
                                 <span class="text-blue-600 font-black">✨ ${selPt.newTried} New</span>
                                 <span>•</span>
-                                <span class="text-amber-600 font-black">🔁 ${selPt.reviewDone} Rev</span>
+                                <span class="text-amber-600 font-black">🔁 ${selPt.isReconstructedRev ? `~${selPt.reviewDone} Rev <span class="text-[10px] font-semibold opacity-80">(est. history)</span>` : `${selPt.reviewDone} Rev`}</span>
                                 <span>•</span>
-                                <span>Total: <b>${selPt.total}</b></span>
+                                <span>Total: <b>${selPt.isReconstructedRev ? '~' : ''}${selPt.total}</b></span>
                                 ${selPt.isPredicted ? `<span class="text-[10px] text-indigo-600">(Base ${selPt.baseReview} + New-Snowball ${selPt.fromNewReview})</span>` : ''}
                             </span>
-                        ` : `<span class="text-[11px] text-slate-400"><i class="ph-bold ph-hand-tap mr-1"></i>Tap or hover any date on the graph to inspect exact New &amp; Review counts.${sb.isAllSets && sb.firstActDateKey && sb.firstDateKey < sb.firstActDateKey ? ` (Full daily Review log started ${escapeHTML(new Date(parseLocalDateKeyMs(sb.firstActDateKey)).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }))}.)` : ''}</span>`}
+                        ` : `<span class="text-[11px] text-slate-400"><i class="ph-bold ph-hand-tap mr-1"></i>Tap or hover any date on the graph to inspect exact New &amp; Review counts.${hasSplitEarlyRev ? ` (Dotted orange = reconstructed from saved daily level history before ${escapeHTML(pts[sb.firstExactRevIdx]?.shortLabel || 'exact log start')}.)` : ''}</span>`}
                     </div>
                 </div>
             </div>
