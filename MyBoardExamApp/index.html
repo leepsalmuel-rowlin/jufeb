@@ -3226,6 +3226,20 @@
             return list;
         }
 
+        // Exact opposite of Leeches First: Cleanest / Strongest / Lowest Leech Rating FIRST -> Highest Leeches LAST!
+        function buildEasyFirstQueue(cards) {
+            const list = [...cards];
+            shuffleArray(list);
+            list.sort((a, b) => {
+                const diff = getCardLeechScore(a) - getCardLeechScore(b);
+                if (diff !== 0) return diff;
+                const missDiff = (Number(a.incorrect) || 0) - (Number(b.incorrect) || 0);
+                if (missDiff !== 0) return missDiff;
+                return (Number(b.level) || 0) - (Number(a.level) || 0);
+            });
+            return list;
+        }
+
         // 50/50 Momentum Mix: Pairs Top Highest Leeches with OK / 0-1 Mistake cards, auto-adjusted to current set size (10/20/30/.../All Due)
         function getLeechMixSetCounts(cards, batchSize = 0) {
             const list = Array.isArray(cards) ? cards : [];
@@ -3639,7 +3653,9 @@
                     ? buildLeechesFirstQueue(dueRev)
                     : state.queueMode === 'leech_mix'
                         ? buildLeechesMomentumMixQueue(dueRev, Number(state.reviewSize) || 0)
-                        : [...dueRev];
+                        : state.queueMode === 'easy_first'
+                            ? buildEasyFirstQueue(dueRev)
+                            : [...dueRev];
             const pool = [...smartDue, ...futureRev];
             return {
                 cards: pool,
@@ -3931,7 +3947,7 @@
             renderApp();
         };
         window.setQueueMode = (mode) => {
-            if (!['smart', 'leeches', 'leech_mix', 'random'].includes(mode)) return;
+            if (!['smart', 'leeches', 'leech_mix', 'easy_first', 'random'].includes(mode)) return;
             state.queueMode = mode;
             saveLocalTelemetryOnly(true);
             renderApp();
@@ -3942,7 +3958,9 @@
                         ? "🔥 Leeches Mode: Highest Leeches First → Lowest!"
                         : mode === 'leech_mix'
                             ? "⚡ 50/50 Mix: Half Top Leeches + Half OK/1-Miss per set!"
-                            : "Queue: Classic Random Order 🔀"
+                            : mode === 'easy_first'
+                                ? "🚀 Easy First: Cleanest / Strongest First → Leeches Last!"
+                                : "Queue: Classic Random Order 🔀"
             );
         };
         window.toggleExactLeechTiers = (event) => {
@@ -5214,6 +5232,9 @@
                 } else if (state.queueMode === 'leech_mix') {
                     // 50/50 Momentum Mix: Half Top Leeches + Half OK/0-1 Mistake cards auto-adjusted to reviewSize!
                     queue = buildLeechesMomentumMixQueue(dueCards, Number(state.reviewSize) || 0);
+                } else if (state.queueMode === 'easy_first') {
+                    // Reverse Leeches: Cleanest / Strongest (Lowest Leech Rating) FIRST -> Highest Leeches LAST!
+                    queue = buildEasyFirstQueue(dueCards);
                 } else {
                     shuffleArray(dueCards);
                     dueCards.sort((a, b) => {
@@ -14276,11 +14297,12 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     ${[10, 20, 30, 40, 50, 100, 0].map(n => `<option value="${n}" ${Number(state.reviewSize ?? 20) === n ? 'selected' : ''}>${n === 0 ? 'All Due' : `${n} / set`}</option>`).join('')}
                                 </select>
                             </div>
-                            <div class="mb-3 grid grid-cols-2 bg-slate-100 p-1 rounded-xl text-[11px] font-bold gap-1">
-                                <button type="button" onclick="window.setQueueMode('smart')" class="py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'smart' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="3 warm-up cards, then spaced hard cards">🎯 Smart</button>
-                                <button type="button" onclick="window.setQueueMode('leeches')" class="py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'leeches' ? 'bg-white text-rose-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="100% Highest Leeches First → Lowest">🔥 Leeches</button>
-                                <button type="button" onclick="window.setQueueMode('leech_mix')" class="py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'leech_mix' ? 'bg-white text-amber-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="50/50 Momentum Mix: Half Top Leeches + Half OK / 0–1 Mistake cards per set (auto-adjusts to set size!)">⚡ 50/50 Mix</button>
-                                <button type="button" onclick="window.setQueueMode('random')" class="py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'random' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Classic shuffled order">🔀 Random</button>
+                            <div class="mb-3 grid grid-cols-6 bg-slate-100 p-1 rounded-xl text-[11px] font-bold gap-1">
+                                <button type="button" onclick="window.setQueueMode('smart')" class="col-span-2 py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'smart' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="3 warm-up cards, then spaced hard cards">🎯 Smart</button>
+                                <button type="button" onclick="window.setQueueMode('leeches')" class="col-span-2 py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'leeches' ? 'bg-white text-rose-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="100% Highest Leeches First → Lowest">🔥 Leeches</button>
+                                <button type="button" onclick="window.setQueueMode('easy_first')" class="col-span-2 py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'easy_first' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Opposite of Leeches: Cleanest / Strongest First → Highest Leeches Last (momentum builder!)">🚀 Easy First</button>
+                                <button type="button" onclick="window.setQueueMode('leech_mix')" class="col-span-3 py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'leech_mix' ? 'bg-white text-amber-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="50/50 Momentum Mix: Half Top Leeches + Half OK / 0–1 Mistake cards per set (auto-adjusts to set size!)">⚡ 50/50 Mix</button>
+                                <button type="button" onclick="window.setQueueMode('random')" class="col-span-3 py-1.5 px-1.5 rounded-lg transition-all ${state.queueMode === 'random' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}" title="Classic shuffled order">🔀 Random</button>
                             </div>
                             ${state.queueMode === 'leeches' ? (() => {
                                 const dueBreakdown = getReviewQueueLoadBreakdown(dueTerms);
@@ -14293,6 +14315,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 return `<div class="mb-3 px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-[10px] font-extrabold text-rose-700 flex items-center justify-between gap-1 flex-wrap">
                                     <span>🔥 High → Low Leech Order</span>
                                     <span class="font-mono">${topBadge}${dueBreakdown.totalActiveLeeches} leech${dueBreakdown.totalActiveLeeches === 1 ? '' : 'es'} • ${dueWithMisses} missed</span>
+                                </div>`;
+                            })() : state.queueMode === 'easy_first' ? (() => {
+                                const cleanZeroCount = dueTerms.filter(t => (Number(t.incorrect) || 0) === 0).length;
+                                const strongL3Count = dueTerms.filter(t => (Number(t.level) || 0) >= 3).length;
+                                return `<div class="mb-3 px-2.5 py-1.5 rounded-xl bg-blue-50 border border-blue-200 text-[10px] font-extrabold text-blue-700 flex items-center justify-between gap-1 flex-wrap">
+                                    <span>🚀 Clean / Easy → Leeches Last</span>
+                                    <span class="font-mono">${cleanZeroCount} clean (0×) • ${strongL3Count} strong L3+</span>
                                 </div>`;
                             })() : state.queueMode === 'leech_mix' ? (() => {
                                 const mixCounts = getLeechMixSetCounts(dueTerms, Number(state.reviewSize ?? 20));
@@ -15632,12 +15661,13 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     }
                 } else {
                     newTried = gCnt;
-                    if (histEstRev > 0) {
+                    const allowHistRecon = !isAllSets || !firstActDateKey || dk <= firstActDateKey;
+                    if (allowHistRecon && histEstRev > 0) {
                         reviewDone = histEstRev;
                         source = 'history_est';
                         hasReconstructedRev = true;
                     } else {
-                        reviewDone = rFb;
+                        reviewDone = isAllSets && firstActDateKey && dk > firstActDateKey ? 0 : rFb;
                         source = isAllSets ? 'legacy' : 'folder';
                     }
                 }
@@ -18670,7 +18700,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                         ? '🔥 Leeches First'
                                         : state.sessionData.queueModeUsed === 'leech_mix'
                                             ? '⚡ 50/50 Leech Mix'
-                                            : 'Review');
+                                            : state.sessionData.queueModeUsed === 'easy_first'
+                                                ? '🚀 Easy First'
+                                                : 'Review');
 
             // Feature 2 & 7: Live Top 1 Impact HUD + Stakes + Clean Block progress (OWNER-ONLY — hidden from classmates!)
             const liveTopInfo = showOwnerHud ? computeTopnotcherIndex() : { score: 0, tier: { icon: '' } };
