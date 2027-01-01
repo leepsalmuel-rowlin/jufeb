@@ -217,7 +217,7 @@
         html.dark .border-green-200\/70 { border-color: rgba(34, 197, 94, 0.45) !important; }
         html.dark .border-lime-200\/80 { border-color: rgba(132, 204, 22, 0.42) !important; }
         html.dark .border-teal-100, html.dark .border-teal-200, html.dark .border-teal-200\/90, html.dark .border-teal-300 { border-color: rgba(20, 184, 166, 0.42) !important; }
-        html.dark .border-amber-100, html.dark .border-amber-200, html.dark .border-amber-200\/70, html.dark .border-amber-300, html.dark .border-amber-300\/90, html.dark .border-yellow-300 { border-color: rgba(245, 158, 11, 0.45) !important; }
+        html.dark .border-amber-100, html.dark .border-amber-200, html.dark .border-amber-200\/80, html.dark .border-amber-200\/70, html.dark .border-amber-300, html.dark .border-amber-300\/90, html.dark .border-yellow-300 { border-color: rgba(245, 158, 11, 0.45) !important; }
         html.dark .border-orange-200, html.dark .border-orange-300 { border-color: rgba(249, 115, 22, 0.45) !important; }
         html.dark .border-rose-100, html.dark .border-rose-200, html.dark .border-rose-300, html.dark .border-red-200, html.dark .border-red-300 { border-color: rgba(244, 63, 94, 0.45) !important; }
         html.dark .border-purple-100, html.dark .border-purple-200, html.dark .border-purple-200\/90, html.dark .border-purple-200\/70, html.dark .border-purple-300 { border-color: rgba(168, 85, 247, 0.42) !important; }
@@ -465,6 +465,10 @@
             lookAheadDays: 2,
             intakeSize: 20,
             reviewSize: 20, // 0 = All Due, or 10/20/30/40/50/100 per set
+            reviewL2Only: false, // Toggleable & persisted: restrict Review quota & queue modes to Level 1-2 cards only
+            weeklyPaceNewTarget: 80, // Weekly daily-average meter target for New Cards Tried/day
+            weeklyPaceRevTarget: 260, // Weekly daily-average meter target for Reviews Done/day
+            showWeeklyPaceSettings: false,
             activeFolderId: 'mdsp',
             studyFolderId: 'all',
             statsFolderId: 'all', 
@@ -964,6 +968,9 @@
                     if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
                     if (typeof tp.reviewSize === 'number' && tp.reviewSize >= 0) state.reviewSize = tp.reviewSize;
                     if (typeof tp.intakeSize === 'number' && tp.intakeSize > 0) state.intakeSize = tp.intakeSize;
+                    if (typeof tp.reviewL2Only === 'boolean') state.reviewL2Only = tp.reviewL2Only;
+                    if (typeof tp.weeklyPaceNewTarget === 'number' && tp.weeklyPaceNewTarget > 0) state.weeklyPaceNewTarget = tp.weeklyPaceNewTarget;
+                    if (typeof tp.weeklyPaceRevTarget === 'number' && tp.weeklyPaceRevTarget > 0) state.weeklyPaceRevTarget = tp.weeklyPaceRevTarget;
                     if (typeof tp.autoSpreadOverdue === 'boolean') state.autoSpreadOverdue = tp.autoSpreadOverdue;
                     if ([3, 5, 7].includes(Number(tp.spreadDays))) state.spreadDays = Number(tp.spreadDays);
                     if (['balance', 'even'].includes(tp.spreadStrategy)) state.spreadStrategy = tp.spreadStrategy;
@@ -1212,6 +1219,9 @@
                 roadmapNewRateOverride: state.roadmapNewRateOverride,
                 reviewSize: Number(state.reviewSize ?? 20),
                 intakeSize: Number(state.intakeSize || 20),
+                reviewL2Only: Boolean(state.reviewL2Only),
+                weeklyPaceNewTarget: Number(state.weeklyPaceNewTarget || 80),
+                weeklyPaceRevTarget: Number(state.weeklyPaceRevTarget || 260),
                 autoSpreadOverdue: Boolean(state.autoSpreadOverdue),
                 spreadDays: [3, 5, 7].includes(Number(state.spreadDays)) ? Number(state.spreadDays) : 5,
                 spreadStrategy: ['balance', 'even'].includes(state.spreadStrategy) ? state.spreadStrategy : 'balance',
@@ -1496,6 +1506,9 @@
                         if (tp.roadmapNewRateOverride === null || tp.roadmapNewRateOverride === 'pace' || typeof tp.roadmapNewRateOverride === 'number') state.roadmapNewRateOverride = tp.roadmapNewRateOverride;
                         if (typeof tp.reviewSize === 'number' && tp.reviewSize >= 0) state.reviewSize = tp.reviewSize;
                         if (typeof tp.intakeSize === 'number' && tp.intakeSize > 0) state.intakeSize = tp.intakeSize;
+                        if (typeof tp.reviewL2Only === 'boolean') state.reviewL2Only = tp.reviewL2Only;
+                        if (typeof tp.weeklyPaceNewTarget === 'number' && tp.weeklyPaceNewTarget > 0) state.weeklyPaceNewTarget = tp.weeklyPaceNewTarget;
+                        if (typeof tp.weeklyPaceRevTarget === 'number' && tp.weeklyPaceRevTarget > 0) state.weeklyPaceRevTarget = tp.weeklyPaceRevTarget;
                         if (typeof tp.autoSpreadOverdue === 'boolean') state.autoSpreadOverdue = tp.autoSpreadOverdue;
                         if ([3, 5, 7].includes(Number(tp.spreadDays))) state.spreadDays = Number(tp.spreadDays);
                         if (['balance', 'even'].includes(tp.spreadStrategy)) state.spreadStrategy = tp.spreadStrategy;
@@ -1655,6 +1668,9 @@
                             roadmapNewRateOverride: state.roadmapNewRateOverride ?? null,
                             reviewSize: Number(state.reviewSize ?? 20),
                             intakeSize: Number(state.intakeSize || 20),
+                            reviewL2Only: Boolean(state.reviewL2Only),
+                            weeklyPaceNewTarget: Number(state.weeklyPaceNewTarget || 80),
+                            weeklyPaceRevTarget: Number(state.weeklyPaceRevTarget || 260),
                             autoSpreadOverdue: Boolean(state.autoSpreadOverdue),
                             spreadDays: [3, 5, 7].includes(Number(state.spreadDays)) ? Number(state.spreadDays) : 5,
                             spreadStrategy: ['balance', 'even'].includes(state.spreadStrategy) ? state.spreadStrategy : 'balance',
@@ -3963,6 +3979,28 @@
                                 : "Queue: Classic Random Order 🔀"
             );
         };
+        window.toggleReviewL2Only = (event) => {
+            if (event) event.stopPropagation();
+            state.reviewL2Only = !state.reviewL2Only;
+            saveLocalTelemetryOnly(true);
+            renderApp();
+            showToast(state.reviewL2Only
+                ? "🛡️ Review Filter ON: Level 1–2 Cards Only (saved!)"
+                : "🌐 Review Filter OFF: All Levels (L1–L6) included!"
+            );
+        };
+        window.toggleWeeklyPaceSettings = (event) => {
+            if (event) event.stopPropagation();
+            state.showWeeklyPaceSettings = !state.showWeeklyPaceSettings;
+            renderApp();
+        };
+        window.updateWeeklyPaceTarget = (field, val) => {
+            const num = Math.max(5, Math.min(1000, parseInt(val, 10) || (field === 'new' ? 80 : 260)));
+            if (field === 'new') state.weeklyPaceNewTarget = num;
+            else state.weeklyPaceRevTarget = num;
+            saveLocalTelemetryOnly(true);
+            renderApp();
+        };
         window.toggleExactLeechTiers = (event) => {
             if (event) event.stopPropagation();
             state.showExactLeechTiers = !state.showExactLeechTiers;
@@ -5223,6 +5261,9 @@
                 queue = newCards.slice(0, state.intakeSize);
             } else if (type === 'review') {
                 let dueCards = activeStudyTerms.filter(t => !t.isNew && t.nextReviewDate <= todayStart);
+                if (state.reviewL2Only) {
+                    dueCards = dueCards.filter(t => (Number(t.level) || 0) <= 2);
+                }
                 if (state.queueMode === 'smart') {
                     // Feature 3: Warm-Up (first 3 non-leech) + Interleaved Leeches (max 5 per 25-card window)
                     queue = buildSmartInterleavedQueue(dueCards);
@@ -5272,6 +5313,7 @@
             state.sessionData = {
                 type,
                 queueModeUsed: type === 'review' ? (state.queueMode || 'smart') : null,
+                reviewL2OnlyUsed: Boolean(type === 'review' && state.reviewL2Only),
                 queue,
                 initialQueueLength: queue.length,
                 startTopScore,
@@ -13968,6 +14010,226 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
         };
 
         // --- STREAMING_CHUNK:Dashboard UI ---
+        function computeWeeklyPaceMeterStats() {
+            const todayStart = getTodayStart();
+            const todayDate = new Date(todayStart);
+            const dayIdxMon0 = (todayDate.getDay() + 6) % 7; // Mon=0 .. Sun=6
+            const daysElapsed = dayIdxMon0 + 1; // 1..7
+            const weekMonMs = todayStart - (dayIdxMon0 * MS_PER_DAY);
+            const dayLabels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+
+            // Index exact graduatedDate counts & lastReviewedDate fallback across current week
+            const gradByDate = {};
+            const revFbByDate = {};
+            (state.terms || []).forEach(t => {
+                if (!t || t.isErroneous) return;
+                let gKey = '';
+                const gTs = Number(t.graduatedDate) || 0;
+                if (!t.isNew && gTs >= weekMonMs) {
+                    const gdt = new Date(gTs);
+                    gdt.setHours(0, 0, 0, 0);
+                    gKey = getLocalDateKeyStr(gdt.getTime());
+                    gradByDate[gKey] = (gradByDate[gKey] || 0) + 1;
+                }
+                const rTs = Number(t.lastReviewedDate) || 0;
+                if (rTs >= weekMonMs) {
+                    const rdt = new Date(rTs);
+                    rdt.setHours(0, 0, 0, 0);
+                    const rKey = getLocalDateKeyStr(rdt.getTime());
+                    if (!gKey || rKey !== gKey) {
+                        revFbByDate[rKey] = (revFbByDate[rKey] || 0) + 1;
+                    }
+                }
+            });
+
+            const act = (state.activityLog && typeof state.activityLog === 'object') ? state.activityLog : {};
+            const days = [];
+            let weekNewDone = 0;
+            let weekRevDone = 0;
+
+            for (let i = 0; i < 7; i++) {
+                const dMs = weekMonMs + (i * MS_PER_DAY);
+                const dk = getLocalDateKeyStr(dMs);
+                const isFuture = i > dayIdxMon0;
+                const isToday = i === dayIdxMon0;
+                let newDone = 0;
+                let revDone = 0;
+
+                if (!isFuture) {
+                    const hrs = act[dk] || null;
+                    let tot = 0, logNew = 0, logRev = 0;
+                    if (hrs) {
+                        Object.values(hrs).forEach(b => {
+                            if (!b) return;
+                            tot += (Number(b.c) || 0) + (Number(b.w) || 0);
+                            logNew += (Number(b.nc) || 0) + (Number(b.nw) || 0);
+                            logRev += (Number(b.rc) || 0) + (Number(b.rw) || 0);
+                        });
+                    }
+                    const gCnt = gradByDate[dk] || 0;
+                    if ((logNew + logRev) > 0) {
+                        newDone = logNew;
+                        revDone = logRev;
+                    } else if (tot > 0) {
+                        newDone = gCnt;
+                        revDone = Math.max(0, tot - gCnt);
+                    } else {
+                        newDone = gCnt;
+                        revDone = revFbByDate[dk] || 0;
+                    }
+                    weekNewDone += newDone;
+                    weekRevDone += revDone;
+                }
+
+                days.push({
+                    idx: i,
+                    label: dayLabels[i],
+                    dateKey: dk,
+                    shortDate: new Date(dMs).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+                    isToday,
+                    isFuture,
+                    newDone,
+                    revDone
+                });
+            }
+
+            const newTarget = Math.max(1, Number(state.weeklyPaceNewTarget) || 80);
+            const revTarget = Math.max(1, Number(state.weeklyPaceRevTarget) || 260);
+
+            const buildMetric = (done, dailyTarget) => {
+                const avg = done / daysElapsed;
+                const expectedToDate = dailyTarget * daysElapsed;
+                const deltaToDate = done - expectedToDate; // >=0 ahead/banked, <0 need more
+                const neededToHitAvg = Math.max(0, expectedToDate - done);
+                const banked = Math.max(0, done - expectedToDate);
+                const weeklyGoal = dailyTarget * 7;
+                const weekLeft = Math.max(0, weeklyGoal - done);
+                const avgPct = Math.min(100, Math.round((avg / dailyTarget) * 100));
+                const weekPct = Math.min(100, Math.round((done / weeklyGoal) * 100));
+                return { done, dailyTarget, avg, expectedToDate, deltaToDate, neededToHitAvg, banked, weeklyGoal, weekLeft, avgPct, weekPct };
+            };
+
+            return {
+                daysElapsed,
+                todayLabel: dayLabels[dayIdxMon0],
+                weekRangeLabel: `${days[0].shortDate} – ${days[6].shortDate}`,
+                days,
+                newMetric: buildMetric(weekNewDone, newTarget),
+                revMetric: buildMetric(weekRevDone, revTarget)
+            };
+        }
+
+        function renderWeeklyPaceMeterCard() {
+            const p = computeWeeklyPaceMeterStats();
+            const nm = p.newMetric;
+            const rm = p.revMetric;
+
+            const renderOneMeter = (m, opts) => {
+                const isOnPace = m.neededToHitAvg === 0;
+                const statusBadge = isOnPace
+                    ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 border border-emerald-200">✅ On Pace${m.banked > 0 ? ` (+${m.banked.toLocaleString()} banked)` : ''}</span>`
+                    : `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-800 border border-rose-200">⚡ Need +${m.neededToHitAvg.toLocaleString()} to hit ${m.dailyTarget}/d</span>`;
+                const barFill = isOnPace ? 'bg-emerald-500' : opts.barCls;
+                return `
+                    <div class="p-3.5 rounded-2xl border ${opts.boxCls} space-y-2.5">
+                        <div class="flex items-center justify-between gap-2 flex-wrap">
+                            <span class="text-xs font-black ${opts.titleCls} flex items-center gap-1.5">
+                                <i class="ph-fill ${opts.icon} text-sm"></i> ${opts.label}
+                            </span>
+                            ${statusBadge}
+                        </div>
+                        <div class="flex items-baseline justify-between gap-2">
+                            <div class="flex items-baseline gap-1.5">
+                                <span class="text-2xl md:text-3xl font-black font-mono tabular-nums ${isOnPace ? 'text-emerald-600' : opts.numCls}">${m.avg.toFixed(1)}</span>
+                                <span class="text-xs font-extrabold text-slate-500">/ ${m.dailyTarget} day avg</span>
+                            </div>
+                            <span class="text-[11px] font-bold font-mono text-slate-500">${m.done.toLocaleString()} / ${m.weeklyGoal.toLocaleString()} wk</span>
+                        </div>
+                        <div class="w-full h-2.5 bg-slate-200/70 rounded-full overflow-hidden">
+                            <div class="h-full ${barFill} rounded-full transition-all duration-500" style="width: ${m.avgPct}%"></div>
+                        </div>
+                        <div class="flex items-center justify-between text-[10px] font-bold text-slate-500 gap-2 flex-wrap">
+                            <span>Mon–${p.todayLabel} target: <b class="font-mono text-slate-700">${m.expectedToDate.toLocaleString()}</b> (${m.done >= m.expectedToDate ? `+${m.banked}` : `-${m.neededToHitAvg}`})</span>
+                            <span>${m.weekLeft === 0 ? '🏆 Weekly goal hit!' : `${m.weekLeft.toLocaleString()} left this wk`}</span>
+                        </div>
+                    </div>
+                `;
+            };
+
+            return `
+                <div class="bg-white rounded-3xl border-2 border-slate-200 p-4 md:p-5 shadow-sm space-y-3.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center gap-2">
+                            <div class="w-8 h-8 rounded-xl bg-indigo-100 text-indigo-600 flex items-center justify-center shrink-0">
+                                <i class="ph-fill ph-gauge text-lg"></i>
+                            </div>
+                            <div>
+                                <h2 class="text-sm md:text-base font-black text-slate-900 leading-tight">Weekly Pace Meter</h2>
+                                <p class="text-[11px] font-bold text-slate-500">This Week (${escapeHTML(p.weekRangeLabel)} • Day ${p.daysElapsed}/7) — catch up or bank extra anytime!</p>
+                            </div>
+                        </div>
+                        <button type="button" onclick="window.toggleWeeklyPaceSettings(event)" class="px-2.5 py-1.5 rounded-xl border text-[11px] font-extrabold flex items-center gap-1 transition-colors ${state.showWeeklyPaceSettings ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border-slate-200'}" title="Edit Weekly Daily Average Targets">
+                            <i class="ph-bold ph-gear-six text-xs"></i> ${nm.dailyTarget} / ${rm.dailyTarget}
+                        </button>
+                    </div>
+
+                    ${state.showWeeklyPaceSettings ? `
+                    <div class="p-3 rounded-2xl bg-slate-50 border border-slate-200 flex flex-wrap items-center gap-3 text-xs fade-in">
+                        <label class="flex items-center gap-1.5 font-extrabold text-blue-700">
+                            <span>✨ New Avg / Day:</span>
+                            <input type="number" min="5" max="1000" value="${nm.dailyTarget}" onchange="window.updateWeeklyPaceTarget('new', this.value)" class="w-20 px-2 py-1 rounded-lg bg-white border border-blue-300 font-mono font-black text-slate-800 outline-none" />
+                        </label>
+                        <label class="flex items-center gap-1.5 font-extrabold text-amber-700">
+                            <span>🔁 Review Avg / Day:</span>
+                            <input type="number" min="5" max="1000" value="${rm.dailyTarget}" onchange="window.updateWeeklyPaceTarget('rev', this.value)" class="w-20 px-2 py-1 rounded-lg bg-white border border-amber-300 font-mono font-black text-slate-800 outline-none" />
+                        </label>
+                        <span class="text-[10px] font-bold text-slate-500">Auto-saved locally &amp; Cloud Sync</span>
+                    </div>
+                    ` : ''}
+
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        ${renderOneMeter(nm, {
+                            label: 'New Tried Avg',
+                            icon: 'ph-sparkle',
+                            boxCls: 'bg-blue-50/70 border-blue-200/80',
+                            titleCls: 'text-blue-800',
+                            numCls: 'text-blue-700',
+                            barCls: 'bg-blue-500'
+                        })}
+                        ${renderOneMeter(rm, {
+                            label: 'Review Done Avg',
+                            icon: 'ph-arrows-clockwise',
+                            boxCls: 'bg-amber-50/70 border-amber-200/80',
+                            titleCls: 'text-amber-800',
+                            numCls: 'text-amber-700',
+                            barCls: 'bg-amber-500'
+                        })}
+                    </div>
+
+                    <!-- Compact Mon-Sun 7-Day Breakdown Strip -->
+                    <div class="grid grid-cols-7 gap-1.5 text-center">
+                        ${p.days.map(d => {
+                            const hitBoth = !d.isFuture && d.newDone >= nm.dailyTarget && d.revDone >= rm.dailyTarget;
+                            const tileCls = d.isToday
+                                ? 'bg-indigo-50 border-indigo-300'
+                                : d.isFuture
+                                    ? 'bg-slate-50 border-slate-200/70 opacity-55'
+                                    : hitBoth
+                                        ? 'bg-emerald-50 border-emerald-200'
+                                        : 'bg-slate-50 border-slate-200';
+                            return `
+                                <div class="rounded-xl border py-1.5 px-1 ${tileCls}" title="${d.label} (${d.shortDate}): ${d.isFuture ? 'Upcoming' : `${d.newDone} New • ${d.revDone} Review`}">
+                                    <div class="text-[9px] font-black uppercase ${d.isToday ? 'text-indigo-700' : 'text-slate-500'}">${d.label}${d.isToday ? '•' : ''}</div>
+                                    <div class="text-[10px] font-black font-mono text-blue-600 leading-tight mt-0.5">${d.isFuture ? '—' : d.newDone}</div>
+                                    <div class="text-[10px] font-black font-mono text-amber-600 leading-tight">${d.isFuture ? '—' : d.revDone}</div>
+                                </div>
+                            `;
+                        }).join('')}
+                    </div>
+                </div>
+            `;
+        }
+
         function renderDashboard() {
             const todayStart = getTodayStart();
             
@@ -13975,7 +14237,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
             const activeStudyTerms = targetFolderIds === null ? state.terms : state.terms.filter(t => targetFolderIds.includes(t.folderId));
             
             const newTerms = activeStudyTerms.filter(t => t.isNew);
-            const dueTerms = activeStudyTerms.filter(t => !t.isNew && t.nextReviewDate <= todayStart);
+            const allDueTerms = activeStudyTerms.filter(t => !t.isNew && t.nextReviewDate <= todayStart);
+            const l2DueTerms = allDueTerms.filter(t => (Number(t.level) || 0) <= 2);
+            const dueTerms = state.reviewL2Only ? l2DueTerms : allDueTerms;
             const finishedToday = activeStudyTerms.filter(t => (t.lastReviewedDate || 0) >= todayStart);
             
             // Separation of Finished today stats (dynamically scoped to All Sets OR the active folder + subfolders!)
@@ -14223,6 +14487,9 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     ${childrenHtml}
                 </div>
 
+                <!-- Weekly Pace Meter (80/d New Tried & 260/d Review Average Tracker) -->
+                ${renderWeeklyPaceMeterCard()}
+
                 <!-- Today's Study Summary Strip (Clean Light Pill — Scopes to All Sets or Active Folder!) -->
                 <div class="flex justify-center">
                     <div class="bg-white text-slate-700 px-3 py-2 rounded-2xl shadow-sm flex items-center text-xs md:text-sm font-bold border-2 border-slate-200 flex-wrap justify-center gap-3 md:gap-5">
@@ -14283,15 +14550,21 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                     <!-- Review -->
                     <div class="bg-white p-6 rounded-3xl border-2 ${dueTerms.length > 0 ? 'border-emerald-300' : 'border-slate-200'} shadow-sm flex flex-col justify-between hover:border-emerald-400 transition-all relative overflow-hidden">
                         <div>
-                            <div class="flex items-center gap-2 mb-2">
-                                <div class="p-2 bg-emerald-100 rounded-xl"><i class="ph-fill ph-lightning text-emerald-600 text-xl"></i></div>
-                                <h3 class="font-extrabold text-slate-800">Fast-Track Review</h3>
+                            <div class="flex items-center justify-between gap-2 mb-2">
+                                <div class="flex items-center gap-2">
+                                    <div class="p-2 bg-emerald-100 rounded-xl"><i class="ph-fill ph-lightning text-emerald-600 text-xl"></i></div>
+                                    <h3 class="font-extrabold text-slate-800">Fast-Track Review</h3>
+                                </div>
+                                <button type="button" onclick="window.toggleReviewL2Only(event)" class="px-2.5 py-1 rounded-xl border text-[10px] font-black flex items-center gap-1 transition-all active:scale-95 ${state.reviewL2Only ? 'bg-amber-100 text-amber-900 border-amber-300 shadow-sm' : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'}" title="Toggle Level 1–2 Only filter (auto-saved! Applies to Review quota, 50/50 Mix, Leeches, Easy First, & Close-Eye)">
+                                    <i class="ph-fill ${state.reviewL2Only ? 'ph-funnel' : 'ph-funnel-simple'} text-xs"></i>
+                                    <span>L1–L2 Only: ${state.reviewL2Only ? 'ON' : 'OFF'}</span>
+                                </button>
                             </div>
-                            <p class="text-xs text-slate-500 mb-4 h-8">Spaced repetition. Terms scheduled for today.</p>
+                            <p class="text-xs text-slate-500 mb-3 h-8">${state.reviewL2Only ? 'Filtered strictly to Level 1 &amp; Level 2 due cards only (saved!).' : 'Spaced repetition. Terms scheduled for today.'}</p>
                             <div class="flex justify-between items-end mb-4">
                                 <div>
-                                    <span class="text-4xl font-black font-mono ${dueTerms.length > 0 ? 'text-emerald-600' : 'text-slate-800'}">${dueTerms.length}</span>
-                                    <span class="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">Due Today</span>
+                                    <span class="text-4xl font-black font-mono ${dueTerms.length > 0 ? (state.reviewL2Only ? 'text-amber-600' : 'text-emerald-600') : 'text-slate-800'}">${dueTerms.length}</span>
+                                    <span class="text-[10px] text-slate-400 block font-bold uppercase tracking-wider">${state.reviewL2Only ? `L1–L2 Due (of ${allDueTerms.length} total)` : `Due Today (${l2DueTerms.length} L1–L2)`}</span>
                                 </div>
                                 <select onchange="window.setReviewSize(this.value)" class="bg-slate-50 border border-slate-200 text-xs font-bold text-slate-700 rounded-lg p-2 outline-none cursor-pointer hover:bg-slate-100" title="Review batch size per set (applies to Visual & Close-Eye Review)">
                                     ${[10, 20, 30, 40, 50, 100, 0].map(n => `<option value="${n}" ${Number(state.reviewSize ?? 20) === n ? 'selected' : ''}>${n === 0 ? 'All Due' : `${n} / set`}</option>`).join('')}
@@ -14338,7 +14611,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                             </button>
                             <div class="flex items-center gap-1.5 pt-0.5">
                                 <button type="button" onclick="window.openSpreadModal(event)" class="flex-1 py-1.5 px-2.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-700 border border-teal-200 font-extrabold text-[11px] flex items-center justify-center gap-1 transition-all active:scale-95" title="Spread remaining review quota across upcoming days (L1 prioritized early!)">
-                                    <i class="ph-bold ph-waves text-sm"></i> Spread Out${dueTerms.length > 0 ? ` (${dueTerms.length})` : ''}
+                                    <i class="ph-bold ph-waves text-sm"></i> Spread Out${allDueTerms.length > 0 ? ` (${allDueTerms.length})` : ''}
                                 </button>
                                 <button type="button" onclick="window.toggleAutoSpreadOverdue(event)" class="py-1.5 px-2.5 rounded-xl border font-extrabold text-[11px] flex items-center gap-1 transition-all active:scale-95 shrink-0 ${state.autoSpreadOverdue ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100' : 'bg-slate-100 text-slate-500 border-slate-200 hover:bg-slate-200'}" title="${state.autoSpreadOverdue ? `Auto-Spread ON: Accidental leftover due cards automatically spread across ${state.spreadDays || 5} days next morning` : 'Auto-Spread OFF: Click to enable automatic overnight spread of leftover reviews'}">
                                     <i class="ph-fill ${state.autoSpreadOverdue ? 'ph-lightning' : 'ph-lightning-slash'} text-xs"></i> Auto: ${state.autoSpreadOverdue ? 'ON' : 'OFF'}
@@ -18702,7 +18975,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                             ? '⚡ 50/50 Leech Mix'
                                             : state.sessionData.queueModeUsed === 'easy_first'
                                                 ? '🚀 Easy First'
-                                                : 'Review');
+                                                : 'Review') + (state.sessionData.reviewL2OnlyUsed ? ' • L1–L2 Only' : '');
 
             // Feature 2 & 7: Live Top 1 Impact HUD + Stakes + Clean Block progress (OWNER-ONLY — hidden from classmates!)
             const liveTopInfo = showOwnerHud ? computeTopnotcherIndex() : { score: 0, tier: { icon: '' } };
