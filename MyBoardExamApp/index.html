@@ -4062,7 +4062,13 @@
                     after: existing,
                     l1: 0,
                     l2: 0,
-                    l3p: 0
+                    l3: 0,
+                    l4p: 0,
+                    l3p: 0,
+                    sumLvl: 0,
+                    sumAcc: 0,
+                    avgLvl: 0,
+                    avgFamPct: 0
                 });
             }
 
@@ -4094,17 +4100,35 @@
                 }
             }
 
-            // Step 2: Sort cards strictly by SRS memory urgency (L1 -> L2 -> L3 -> L4+, earliest due first, leeches first!)
+            // Step 2: Sort cards strictly from LOWEST level / LEAST familiar -> HIGHEST level / MOST familiar
+            // Nearest day (Tomorrow / Day 1) gets lowest-level & weakest/leech cards;
+            // Farthest day gets highest-level & most familiar cards (highest accuracy, fewest mistakes, most correct reps)!
+            const getCardFamiliarity = (t) => {
+                const c = Number(t.correct) || 0;
+                const w = Number(t.incorrect) || 0;
+                const tot = c + w;
+                return tot > 0 ? (c / tot) : 0.5;
+            };
             const sorted = [...list].sort((a, b) => {
+                // 1. Level ascending: L1 -> L2 -> L3 -> L4 -> L5 -> L6+
                 const lvA = Number(a.level) || 1;
                 const lvB = Number(b.level) || 1;
                 if (lvA !== lvB) return lvA - lvB;
-                const dtDiff = (Number(a.nextReviewDate) || 0) - (Number(b.nextReviewDate) || 0);
-                if (dtDiff !== 0) return dtDiff;
-                return (Number(b.incorrect) || 0) - (Number(a.incorrect) || 0);
+                // 2. Within same level: lowest accuracy (least familiar) FIRST -> highest accuracy (most familiar) LAST
+                const famA = getCardFamiliarity(a);
+                const famB = getCardFamiliarity(b);
+                if (Math.abs(famA - famB) > 1e-6) return famA - famB;
+                // 3. Within same accuracy: more mistakes/leeches FIRST -> 0 mistakes LAST
+                const wDiff = (Number(b.incorrect) || 0) - (Number(a.incorrect) || 0);
+                if (wDiff !== 0) return wDiff;
+                // 4. Within same mistakes: fewer correct reps FIRST -> more correct reps (stronger familiarity) LAST
+                const cDiff = (Number(a.correct) || 0) - (Number(b.correct) || 0);
+                if (cDiff !== 0) return cDiff;
+                // 5. Tie-breaker: earliest due date (most overdue) FIRST
+                return (Number(a.nextReviewDate) || 0) - (Number(b.nextReviewDate) || 0);
             });
 
-            // Step 3: Fill earliest days with most urgent cards (L1 & leeches ALWAYS land earliest!)
+            // Step 3: Fill earliest days with lowest-level/weakest cards -> farthest days with highest-level/most familiar cards!
             const assignments = new Map();
             let cursor = 0;
             let l1Count = 0, l2Count = 0, l3pCount = 0;
@@ -4114,9 +4138,19 @@
                     const card = sorted[cursor++];
                     assignments.set(card.id, b.dayStartMs);
                     const lv = Number(card.level) || 1;
+                    b.sumLvl += lv;
+                    b.sumAcc += getCardFamiliarity(card);
                     if (lv <= 1) { b.l1++; l1Count++; }
                     else if (lv === 2) { b.l2++; l2Count++; }
-                    else { b.l3p++; l3pCount++; }
+                    else {
+                        b.l3p++; l3pCount++;
+                        if (lv === 3) b.l3++;
+                        else b.l4p++;
+                    }
+                }
+                if (b.added > 0) {
+                    b.avgLvl = b.sumLvl / b.added;
+                    b.avgFamPct = Math.round((b.sumAcc / b.added) * 100);
                 }
             }
 
@@ -21804,7 +21838,7 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                 <div class="p-2 rounded-xl bg-teal-100 text-teal-700"><i class="ph-fill ph-waves text-xl"></i></div>
                                 <div>
                                     <h3 class="font-black text-slate-900 text-base leading-tight">Spread Out Review Quota</h3>
-                                    <p class="text-[11px] font-semibold text-slate-500">L1 &amp; leeches stay earliest • 1-tap Undo anytime</p>
+                                    <p class="text-[11px] font-semibold text-slate-500">Lowest level &amp; least familiar → nearest • Highest level &amp; familiar → farthest</p>
                                 </div>
                             </div>
                             <button type="button" onclick="window.closeSpreadModal(event)" class="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-500 transition-colors">
@@ -21863,7 +21897,25 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                     ${!state.spreadIncludeToday ? `<span class="text-[10px] font-extrabold text-emerald-600">Tonight: ${spreadDueCards.length} → 0</span>` : ''}
                                 </div>
                                 <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                                    ${previewPlan.buckets.map(b => `
+                                    ${(() => {
+                                        const activeIdxList = previewPlan.buckets.map((bk, idx) => bk.added > 0 ? idx : -1).filter(idx => idx !== -1);
+                                        const firstActiveIdx = activeIdxList.length > 0 ? activeIdxList[0] : -1;
+                                        const lastActiveIdx = activeIdxList.length > 1 ? activeIdxList[activeIdxList.length - 1] : -1;
+                                        return previewPlan.buckets.map((b, idx) => {
+                                            const tierBadge = b.added > 0
+                                                ? (idx === firstActiveIdx
+                                                    ? `<span class="text-[9px] font-black text-rose-700">🔥 Weakest</span>`
+                                                    : idx === lastActiveIdx
+                                                        ? `<span class="text-[9px] font-black text-emerald-700">✨ Most Familiar</span>`
+                                                        : '')
+                                                : '';
+                                            const lvlBreakdown = [
+                                                b.l1 > 0 ? `L1:${b.l1}` : '',
+                                                b.l2 > 0 ? `L2:${b.l2}` : '',
+                                                b.l3 > 0 ? `L3:${b.l3}` : '',
+                                                b.l4p > 0 ? `L4+:${b.l4p}` : ''
+                                            ].filter(Boolean).join(' • ');
+                                            return `
                                         <div class="p-2.5 rounded-xl border ${b.added > 0 ? 'bg-teal-50/80 border-teal-200' : 'bg-slate-50 border-slate-200'}">
                                             <div class="flex items-center justify-between gap-1 text-[10px] font-extrabold text-slate-500">
                                                 <span>${b.dayLabel}</span>
@@ -21876,12 +21928,16 @@ Respond ONLY with valid JSON: {"stem": "...", "choices": {${expectedKeys.map(k =
                                                 ${b.added > 0 ? `<span class="text-[10px] font-black text-teal-700">(+${b.added})</span>` : ''}
                                             </div>
                                             ${b.added > 0 ? `
-                                            <div class="mt-1 text-[9px] font-bold text-slate-500 truncate">
-                                                ${[b.l1 > 0 ? `L1:${b.l1}` : '', b.l2 > 0 ? `L2:${b.l2}` : '', b.l3p > 0 ? `L3+:${b.l3p}` : ''].filter(Boolean).join(' • ')}
+                                            <div class="mt-1 text-[9px] font-bold text-slate-500 truncate">${lvlBreakdown}</div>
+                                            <div class="mt-0.5 flex items-center justify-between gap-1 text-[9px] font-bold text-slate-500 font-mono">
+                                                <span>Avg L${b.avgLvl.toFixed(1)} • ${b.avgFamPct}%</span>
+                                                ${tierBadge}
                                             </div>
                                             ` : `<div class="mt-1 text-[9px] font-bold text-slate-400">No extra added</div>`}
                                         </div>
-                                    `).join('')}
+                                    `;
+                                        }).join('');
+                                    })()}
                                 </div>
                             </div>
                             ` : ''}
